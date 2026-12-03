@@ -739,8 +739,10 @@ pub async fn download_model(
         return Err("Use a plain .gguf filename without directory components.".into());
     }
     let parsed_url = reqwest::Url::parse(&url).map_err(|_| "Invalid download URL")?;
-    if !matches!(parsed_url.scheme(), "http" | "https") {
-        return Err("Download URL must use HTTP or HTTPS.".into());
+    // Model weights are executable-adjacent binaries: never accept them over
+    // plain HTTP where a network attacker could swap the file in transit.
+    if parsed_url.scheme() != "https" {
+        return Err("Download URL must use HTTPS.".into());
     }
 
     let dl_handle = state.register_download(&filename)?;
