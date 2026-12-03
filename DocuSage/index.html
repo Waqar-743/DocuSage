@@ -3,8 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#FBF9F5" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0B1220" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F4F1E9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0E1011" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <script>
+      // Apply the saved (or system) site theme before first paint to avoid a flash.
+      (function () {
+        try {
+          var saved = localStorage.getItem("docusage-site-theme");
+          var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.dataset.siteTheme = dark ? "dark" : "light";
+        } catch (e) {
+          document.documentElement.dataset.siteTheme = "light";
+        }
+      })();
+    </script>
 
     <title>DocuSage — Private Offline &amp; Cloud AI Document Chat, Hybrid SQLite RAG</title>
     <meta
@@ -24,13 +38,6 @@
     <link rel="icon" type="image/png" href="%BASE_URL%media/docusage-logo.png" />
     <link rel="apple-touch-icon" href="%BASE_URL%media/docusage-logo.png" />
 
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-    />
-    <link rel="preload" as="image" href="%BASE_URL%media/desktop-dark.webp" type="image/webp" />
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
@@ -45,7 +52,7 @@
     <meta property="og:image" content="https://waqar-743.github.io/DocuSage/media/desktop-dark.webp" />
     <meta property="og:image:type" content="image/webp" />
     <meta property="og:image:width" content="1440" />
-    <meta property="og:image:height" content="1000" />
+    <meta property="og:image:height" content="920" />
     <meta property="og:image:alt" content="DocuSage private AI document workspace and local RAG dashboard" />
 
     <!-- Twitter / X -->
@@ -127,10 +134,18 @@
             "mainEntity": [
               {
                 "@type": "Question",
-                "name": "What do I need for 100% offline use?",
+                "name": "Is DocuSage really free?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Open Settings -> Offline models and click Download & Run on any model (starting at 229 MB). The built-in isolated llama.cpp engine is already included — after one download, search and chat run completely offline."
+                  "text": "Yes. DocuSage is free and open source. If you connect a cloud AI such as Gemini, ChatGPT or Claude, that provider may charge you for their API; offline models cost nothing."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What do I need to use it fully offline?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Open Settings → Offline models and click Download & Run on any model (the smallest is 229 MB). The engine is built in, so after that one download everything works with no internet connection."
                 }
               },
               {
@@ -138,31 +153,31 @@
                 "name": "Which documents can I import?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "36 text, document, and code formats up to 50 MB — including text-based PDFs, Markdown, CSV, JSON, Python, TypeScript, and Rust. Image-only scans need OCR before import."
+                  "text": "36 text, document and code formats, up to 50 MB each — including text-based PDFs, Markdown, CSV, JSON, Python, TypeScript and Rust. Image-only scans need OCR before import."
                 }
               },
               {
                 "@type": "Question",
-                "name": "Does cloud mode upload my full files?",
+                "name": "What does a cloud AI actually see?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "No. Parsing, SQLite indexing, and retrieval stay on your machine. Cloud providers only receive your prompt, chat history, and retrieved excerpts."
+                  "text": "Your question, the recent conversation, and the text needed to answer: the full text of a small file, or the best-matching passages of a large one. With Gemini or ChatGPT, passages may also be sent to build the search index — pick “FTS5 Offline Only” under Settings → RAG & Context to keep indexing local. Your files and your search index stay on your computer."
                 }
               },
               {
                 "@type": "Question",
-                "name": "How do I summon or quit DocuSage?",
+                "name": "Can I trust the answers?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Press Alt+Space anywhere to toggle Spotlight at your cursor, or use the system tray. Pressing Escape hides it without losing state; choose Quit from the tray to exit."
+                  "text": "No AI is perfect, so DocuSage shows its work. Every answer lists the passages it used, and you can open each one to check it against your file."
                 }
               },
               {
                 "@type": "Question",
-                "name": "Are AI answers and citations guaranteed accurate?",
+                "name": "How do I open, hide or quit it?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "No AI model is infallible. DocuSage includes an expandable Smart Context Inspector so you can verify the exact retrieved excerpts against your original file."
+                  "text": "Press Alt+Space anywhere to show or hide DocuSage next to your cursor. Esc hides it without losing anything. To quit completely, use the tray icon."
                 }
               },
               {
@@ -170,7 +185,7 @@
                 "name": "Which platforms are supported?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Signed-pipeline Windows x64 (.exe and .msi) installers publish on GitHub Releases, and full source builds are documented for Windows, Linux, and macOS."
+                  "text": "Ready-made installers are published for Windows 10 and 11 (x64). The README explains how to build it yourself on Linux and macOS."
                 }
               }
             ]
@@ -184,11 +199,11 @@
     <div id="root"></div>
     <noscript>
       <main style="max-width:720px;margin:64px auto;padding:0 24px;font-family:system-ui,sans-serif;line-height:1.6;">
-        <h1>DocuSage 2.0 — Ask your files. Keep them yours.</h1>
+        <h1>DocuSage — Ask your files. Keep them yours.</h1>
         <p>
-          Private local-first AI document chat and Hybrid SQLite RAG for your desktop. Search 36 file formats locally,
-          run offline GGUF models via llama-server, or connect Gemini, Claude, OpenAI, and Ollama — all summoned
-          instantly with Alt+Space.
+          A free desktop app that reads your PDFs, notes and code, answers your questions in plain language, and shows
+          the exact lines every answer came from. It runs on your own computer, even offline, and can also use Gemini,
+          ChatGPT, Claude, Ollama or LM Studio. Press Alt+Space from any app to ask.
         </p>
         <p>
           <a href="https://github.com/Waqar-743/DocuSage/releases/latest">Download for Windows</a> ·

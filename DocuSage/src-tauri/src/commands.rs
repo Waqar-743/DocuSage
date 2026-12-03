@@ -739,8 +739,10 @@ pub async fn download_model(
         return Err("Use a plain .gguf filename without directory components.".into());
     }
     let parsed_url = reqwest::Url::parse(&url).map_err(|_| "Invalid download URL")?;
-    if !matches!(parsed_url.scheme(), "http" | "https") {
-        return Err("Download URL must use HTTP or HTTPS.".into());
+    // Model weights are executable-adjacent binaries: never accept them over
+    // plain HTTP where a network attacker could swap the file in transit.
+    if parsed_url.scheme() != "https" {
+        return Err("Download URL must use HTTPS.".into());
     }
 
     let dl_handle = state.register_download(&filename)?;
@@ -1191,6 +1193,17 @@ pub fn list_downloaded_models(
     Ok(models)
 }
 
+/// True when `path` resolves (after following symlinks and `..`) to a location
+/// inside one of `dirs`. Missing directories are skipped.
+fn is_inside_any_dir(path: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    dirs.iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|dir| target.starts_with(&dir) && target != dir)
+}
+
 #[tauri::command]
 pub fn delete_model(
     app: tauri::AppHandle,
@@ -1205,6 +1218,23 @@ pub fn delete_model(
     {
         return Err("Only a GGUF model file can be deleted.".into());
     }
+
+    // Only delete files that live inside a folder DocuSage manages. Without this
+    // check the webview could ask the backend to remove any .gguf on the disk.
+    let mut managed_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(app_models) = app.path().app_data_dir().map(|d| d.join("models")) {
+        managed_dirs.push(app_models);
+    }
+    if let Ok(configured) = state.model_path.read() {
+        managed_dirs.push(configured.clone());
+    }
+    if let Some(docs) = dirs::document_dir().map(|d| d.join("DocuSage").join("models")) {
+        managed_dirs.push(docs);
+    }
+    if !is_inside_any_dir(&path, &managed_dirs) {
+        return Err("Only models stored in DocuSage's model folders can be deleted.".into());
+    }
+
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1389,6 +1419,29 @@ mod tests {
         assert_eq!(content_range_start("bytes */1000"), None);
         assert_eq!(content_range_total("bytes 1024-4095/4096"), Some(4096));
         assert_eq!(content_range_total("bytes 0-0/*"), None);
+    }
+
+    #[test]
+    fn model_deletion_is_confined_to_managed_dirs() {
+        let root = std::env::temp_dir().join(format!("docusage-del-{}", uuid::Uuid::new_v4()));
+        let managed = root.join("models");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = managed.join("ok.gguf");
+        let outside_file = outside.join("victim.gguf");
+        std::fs::write(&inside_file, b"GGUF").unwrap();
+        std::fs::write(&outside_file, b"GGUF").unwrap();
+
+        let dirs = vec![managed.clone()];
+        assert!(is_inside_any_dir(&inside_file, &dirs));
+        assert!(!is_inside_any_dir(&outside_file, &dirs));
+        // Traversal out of the managed folder is rejected after canonicalization.
+        assert!(!is_inside_any_dir(&managed.join("..").join("elsewhere").join("victim.gguf"), &dirs));
+        // The managed directory itself is never a deletable target.
+        assert!(!is_inside_any_dir(&managed, &dirs));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -29,5 +29,9 @@ test-results/
 11.11.0
 docusage (1)/
 
-# Environment (contains local paths)
-DocuSage/src-tauri/.env
+# Environment files (local paths, API keys) — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key

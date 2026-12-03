@@ -1,200 +1,187 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Cpu, FileText, Lock, Send, Sparkles, X } from 'lucide-react';
-import { SANDBOX_DOCS, type SandboxDoc } from './data';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ArrowUp, FileText, Lock, Search, X } from 'lucide-react';
+import { DESK_DOCS } from './data';
 
-type Props = {
-  open: boolean;
-  onClose: () => void;
-};
+type Props = { open: boolean; onClose: () => void };
 
-type Message = {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  citation?: string;
-  route?: string;
-};
+type Message = { id: number; role: 'user' | 'assistant'; text: string; source?: string };
 
-function buildReply(doc: SandboxDoc, prompt: string): { text: string; citation: string } {
-  const lower = prompt.toLowerCase();
-  if (lower.includes('open') || lower.includes('time') || lower.includes('check')) {
+const SUGGESTIONS = ['Are my files uploaded?', 'Does it work offline?', 'How much notice do I give?'];
+
+/** A scripted stand-in for the model: everything runs in this page. */
+function reply(prompt: string, docId: string): { text: string; source?: string } {
+  const q = prompt.toLowerCase();
+  const doc = DESK_DOCS.find((d) => d.id === docId) ?? DESK_DOCS[0];
+  if (/upload|cloud|privacy|private|safe|send|share/.test(q)) {
     return {
-      text: 'The Aurora field station opens at 08:30 with visitor check-in in the east hall [1].',
-      citation: doc.citationLabel,
+      text: 'No. Your files are read and indexed on your computer. With an offline model nothing is sent anywhere. With a cloud AI, your question, the recent chat and the text needed to answer are shared — the Privacy section below has the details.',
+      source: 'Privacy · how DocuSage answers',
     };
   }
-  if (lower.includes('key') || lower.includes('privacy') || lower.includes('upload') || lower.includes('safe')) {
+  if (/offline|internet|wi-?fi|plane|network/.test(q)) {
     return {
-      text: 'All parsing and SQLite indexing run on your computer. API keys stay in the OS keyring, and local GGUF sends 0 bytes to the cloud [1].',
-      citation: '[1] security_notes.md · OS Keyring & Local WAL',
+      text: 'Yes. Download a free model once — the smallest is 229 MB — and DocuSage answers with no internet connection at all.',
+      source: 'Settings → Offline models',
     };
   }
-  if (lower.includes('size') || lower.includes('mb') || lower.includes('fast') || lower.includes('rag')) {
-    return {
-      text: 'DocuSage pairs a compact native desktop app with embedded SQLite FTS5 + in-Rust cosine RRF and a crash-isolated llama.cpp worker [1].',
-      citation: '[1] hybrid_search.rs · RRF Fusion (k = 60)',
-    };
+  if (/notice|move|lease|rent|landlord/.test(q)) {
+    const lease = DESK_DOCS[0];
+    return { text: lease.answer, source: lease.where };
+  }
+  if (/search|rank|keyword|meaning|rrf|fusion/.test(q)) {
+    const code = DESK_DOCS[1];
+    return { text: code.answer, source: code.where };
+  }
+  if (/trial|result|study|recall/.test(q)) {
+    const notes = DESK_DOCS[2];
+    return { text: notes.answer, source: notes.where };
   }
   return {
-    text: `${doc.answer}`,
-    citation: doc.citationLabel,
+    text: `This demo only knows a little about ${doc.name}. Here’s what it found: ${doc.answer}`,
+    source: doc.where,
   };
 }
 
 export function SpotlightModal({ open, onClose }: Props) {
-  const [docId, setDocId] = useState(SANDBOX_DOCS[0].id);
+  const [docId, setDocId] = useState(DESK_DOCS[0].id);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<Message[]>([
     {
-      id: 'welcome',
+      id: 0,
       role: 'assistant',
-      text: SANDBOX_DOCS[0].answer,
-      citation: SANDBOX_DOCS[0].citationLabel,
-      route: SANDBOX_DOCS[0].route,
+      text: 'Hi — pick a file below and ask me anything about it. This demo runs entirely in your browser.',
     },
   ]);
-
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const activeDoc = SANDBOX_DOCS.find((doc) => doc.id === docId) ?? SANDBOX_DOCS[0];
+  const feedRef = useRef<HTMLDivElement>(null);
+  const nextId = useRef(1);
 
+  // Focus the input on open, restore focus to the opener on close, lock page scroll.
   useEffect(() => {
     if (!open) return;
-    const timeout = window.setTimeout(() => inputRef.current?.focus(), 40);
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
+    const previous = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const t = window.setTimeout(() => inputRef.current?.focus(), 30);
     return () => {
-      window.clearTimeout(timeout);
-      window.removeEventListener('keydown', onKey);
+      window.clearTimeout(t);
+      document.body.style.overflow = overflow;
+      previous?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
+
+  useEffect(() => {
+    feedRef.current?.scrollTo?.({ top: feedRef.current.scrollHeight, behavior: 'smooth' });
+  }, [messages]);
 
   if (!open) return null;
 
-  const ask = (questionText: string) => {
-    const trimmed = questionText.trim();
-    if (!trimmed) return;
-    const reply = buildReply(activeDoc, trimmed);
+  const ask = (text: string) => {
+    const question = text.trim();
+    if (!question) return;
+    const answer = reply(question, docId);
     setMessages((prev) => [
-      ...prev.slice(-3),
-      { id: `u-${Date.now()}`, role: 'user', text: trimmed },
-      {
-        id: `a-${Date.now() + 1}`,
-        role: 'assistant',
-        text: reply.text,
-        citation: reply.citation,
-        route: activeDoc.route,
-      },
+      ...prev.slice(-4),
+      { id: nextId.current++, role: 'user', text: question },
+      { id: nextId.current++, role: 'assistant', text: answer.text, source: answer.source },
     ]);
     setInput('');
   };
 
-  const handleSubmit = (event: FormEvent) => {
+  const onSubmit = (event: FormEvent) => {
     event.preventDefault();
     ask(input);
   };
 
-  const quickPrompts = [
-    'When does the station open?',
-    'Is my file uploaded to the cloud?',
-    'How does Hybrid RAG stay <10 MB?',
-  ];
+  // Escape closes; Tab is trapped inside the dialog.
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab' || !dialogRef.current) return;
+    const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const activeDoc = DESK_DOCS.find((d) => d.id === docId) ?? DESK_DOCS[0];
 
   return (
     <div
-      className="spotlight-backdrop"
-      role="presentation"
-      onClick={(event) => {
+      className="sl-backdrop"
+      onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div
-        className="spotlight-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="spotlight-title"
-      >
-        <div className="spotlight-head">
-          <div className="spotlight-brand">
-            <Sparkles size={15} aria-hidden="true" />
-            <h2 id="spotlight-title">DocuSage Spotlight</h2>
-            <span className="spotlight-badge">440×560 Simulator</span>
-          </div>
-          <button
-            type="button"
-            className="spotlight-close"
-            onClick={onClose}
-            aria-label="Close Spotlight simulator"
-          >
+      <div ref={dialogRef} className="sl" role="dialog" aria-modal="true" aria-label="DocuSage Spotlight" onKeyDown={onKeyDown}>
+        <form className="sl-form" onSubmit={onSubmit}>
+          <Search size={18} aria-hidden="true" />
+          <label className="sr-only" htmlFor="sl-input">
+            Ask a question about {activeDoc.name}
+          </label>
+          <input
+            id="sl-input"
+            ref={inputRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={`Ask about ${activeDoc.name}…`}
+            autoComplete="off"
+          />
+          <button type="submit" className="sl-send" aria-label="Send question" disabled={!input.trim()}>
+            <ArrowUp size={16} aria-hidden="true" />
+          </button>
+          <button type="button" className="sl-close" onClick={onClose} aria-label="Close Spotlight demo">
             <X size={16} aria-hidden="true" />
           </button>
-        </div>
+        </form>
 
-        <div className="spotlight-docs" role="group" aria-label="Select Spotlight file">
-          {SANDBOX_DOCS.map((doc) => (
-            <button
-              key={doc.id}
-              type="button"
-              className={doc.id === activeDoc.id ? 'active' : ''}
-              aria-pressed={doc.id === activeDoc.id}
-              onClick={() => setDocId(doc.id)}
-            >
-              <FileText size={13} aria-hidden="true" /> {doc.name}
-            </button>
-          ))}
-        </div>
-
-        <div className="spotlight-feed" aria-live="polite">
-          {messages.map((msg) => (
-            <div key={msg.id} className={`spotlight-msg spotlight-msg-${msg.role}`}>
-              <p>{msg.text}</p>
-              {msg.citation && (
-                <div className="spotlight-cite">
-                  <span>{msg.route}</span>
-                  <code>{msg.citation}</code>
-                </div>
+        <div className="sl-feed" ref={feedRef} role="log" aria-label="Conversation" tabIndex={0}>
+          {messages.map((m) => (
+            <div key={m.id} className={`sl-msg sl-${m.role}`}>
+              <p>{m.text}</p>
+              {m.source && (
+                <p className="sl-source">
+                  <span aria-hidden="true">1</span> {m.source}
+                </p>
               )}
             </div>
           ))}
         </div>
 
-        <div className="spotlight-chips">
-          {quickPrompts.map((prompt) => (
-            <button key={prompt} type="button" onClick={() => ask(prompt)}>
-              {prompt}
+        <div className="sl-suggest" role="group" aria-label="Suggested questions">
+          {SUGGESTIONS.map((s) => (
+            <button key={s} type="button" onClick={() => ask(s)}>
+              {s}
             </button>
           ))}
         </div>
 
-        <form className="spotlight-form" onSubmit={handleSubmit}>
-          <label className="sr-only" htmlFor="spotlight-input">
-            Ask a question in the Spotlight simulator
-          </label>
-          <input
-            id="spotlight-input"
-            ref={inputRef}
-            type="text"
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            placeholder={`Ask ${activeDoc.name}…`}
-          />
-          <button type="submit" aria-label="Send simulated question">
-            <Send size={15} aria-hidden="true" />
-          </button>
-        </form>
-
-        <div className="spotlight-foot">
-          <span>
-            <Lock size={12} aria-hidden="true" /> Local SQLite · 0 B uploaded
+        <footer className="sl-foot">
+          <div className="sl-docs" role="group" aria-label="Attached file">
+            {DESK_DOCS.map((d) => (
+              <button key={d.id} type="button" aria-pressed={d.id === docId} onClick={() => setDocId(d.id)}>
+                <FileText size={12} aria-hidden="true" /> {d.name}
+              </button>
+            ))}
+          </div>
+          <span className="sl-hint">
+            <Lock size={11} aria-hidden="true" /> Nothing leaves this page · <kbd>Esc</kbd> to close
           </span>
-          <span>
-            <Cpu size={12} aria-hidden="true" /> Press <kbd>Esc</kbd> to hide
-          </span>
-        </div>
+        </footer>
       </div>
     </div>
   );

@@ -1,487 +1,371 @@
-import { useEffect, useState } from 'react';
-import {
-  ArrowRight,
-  Columns2,
-  Command,
-  Download,
-  Feather,
-  GitBranch,
-  Github,
-  Menu,
-  Moon,
-  Sparkles,
-  Sun,
-  X,
-} from 'lucide-react';
-import {
-  FAQ_ITEMS,
-  GALLERY_TABS,
-  IMAGES,
-  INSTALL_STEPS,
-  LINKS,
-  RHYTHM_STEPS,
-  STORY_MOMENTS,
-  V2_HIGHLIGHTS,
-} from './marketing/data';
-import { HeroSandbox } from './marketing/HeroSandbox';
-import { PipelineLab } from './marketing/PipelineLab';
-import { PrivacyVault } from './marketing/PrivacyVault';
+import { useEffect, useState, type ReactNode } from 'react';
+import { ArrowRight, ArrowUp, Download, Github, Menu, Moon, Sparkles, Sun, X } from 'lucide-react';
+import '@fontsource-variable/newsreader/wght.css';
+import '@fontsource-variable/newsreader/wght-italic.css';
+import '@fontsource-variable/geist/wght.css';
+import '@fontsource-variable/geist-mono/wght.css';
+import { FAQ_ITEMS, IMAGES, INSTALL_STEPS, LINKS, VERSION } from './marketing/data';
+import { Features } from './marketing/Features';
+import { Ref, SourcesList } from './marketing/Footnotes';
+import { HeroDesk } from './marketing/HeroDesk';
+import { HowItWorks } from './marketing/HowItWorks';
+import { PrivacyBoundary } from './marketing/PrivacyBoundary';
+import { SmartSearch } from './marketing/SmartSearch';
 import { SpotlightModal } from './marketing/SpotlightModal';
+import { Tour } from './marketing/Tour';
+import { useScrollReveal, useSiteTheme } from './marketing/hooks';
 import './MarketingSite.css';
 
-const HIGHLIGHT_ICONS = [Columns2, GitBranch, Command, Feather];
+const NAV = [
+  { href: '#how', label: 'How it works' },
+  { href: '#features', label: 'Features' },
+  { href: '#privacy', label: 'Privacy' },
+  { href: '#tour', label: 'Tour' },
+  { href: '#faq', label: 'FAQ' },
+];
+
+const external = { target: '_blank', rel: 'noopener noreferrer' } as const;
 
 function Brand() {
   return (
-    <a className="brand-mark" href="#top" aria-label="DocuSage home">
-      <img src={IMAGES.logo} alt="" width="34" height="34" />
+    <a className="brand" href="#top" aria-label="DocuSage — back to top">
+      <img src={IMAGES.logo} alt="" width="30" height="30" />
       <span>DocuSage</span>
     </a>
   );
 }
 
+function SectionHead({
+  n,
+  label,
+  id,
+  lead,
+  children,
+}: {
+  n: number;
+  label: string;
+  id: string;
+  lead?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <header className="sec-head" data-reveal>
+      <p className="sec-label">
+        <span className="sec-n">§ {n}</span>
+        {label}
+      </p>
+      <h2 id={id}>{children}</h2>
+      {lead && <p className="sec-lead">{lead}</p>}
+    </header>
+  );
+}
+
 function MarketingSite() {
+  const [theme, toggleTheme] = useSiteTheme();
   const [navOpen, setNavOpen] = useState(false);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
-  const [storySolved, setStorySolved] = useState(false);
-  const [rhythmIndex, setRhythmIndex] = useState(1);
-  const [galleryTabId, setGalleryTabId] = useState(GALLERY_TABS[0].id);
-  const [previewTheme, setPreviewTheme] = useState<'light' | 'dark'>('dark');
-  const [scrollProgress, setScrollProgress] = useState(0);
+  const [scrolled, setScrolled] = useState(false);
+  const [progress, setProgress] = useState(0);
 
-  const activeRhythm = RHYTHM_STEPS[rhythmIndex] ?? RHYTHM_STEPS[0];
-  const activeGallery =
-    GALLERY_TABS.find((tab) => tab.id === galleryTabId) ?? GALLERY_TABS[0];
-
-  const galleryImageSrc = activeGallery.hasThemeSwitch
-    ? previewTheme === 'light'
-      ? IMAGES.dashboardLight
-      : IMAGES.dashboardDark
-    : activeGallery.image ?? IMAGES.dashboardDark;
+  useScrollReveal();
 
   useEffect(() => {
-    document.body.classList.add('marketing-body');
-    return () => document.body.classList.remove('marketing-body');
+    document.body.classList.add('site-body');
+    return () => document.body.classList.remove('site-body');
   }, []);
 
+  // Alt+Space opens the Spotlight demo, just like the desktop app. Escape closes overlays.
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
+    const onKey = (event: KeyboardEvent) => {
       if (event.altKey && (event.code === 'Space' || event.key === ' ')) {
         event.preventDefault();
-        setSpotlightOpen((open) => !open);
+        setSpotlightOpen((v) => !v);
+      } else if (event.key === 'Escape') {
+        setSpotlightOpen(false);
+        setNavOpen(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   useEffect(() => {
     const onScroll = () => {
-      const scrollable = document.documentElement.scrollHeight - window.innerHeight;
-      if (scrollable <= 0) {
-        setScrollProgress(0);
-        return;
-      }
-      setScrollProgress(Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100)));
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      setScrolled(window.scrollY > 8);
+      setProgress(max > 0 ? Math.min(1, window.scrollY / max) : 0);
     };
     onScroll();
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  const closeNav = () => setNavOpen(false);
+  const openSpotlight = () => setSpotlightOpen(true);
+  const showTop = progress > 0.08;
+
   return (
-    <div className="ds-site" id="top">
-      <a className="skip-link" href="#main-content">
+    <div className="site" id="top">
+      <a className="skip" href="#main">
         Skip to content
       </a>
 
-      <header className="ds-nav">
-        <div className="scroll-rail" aria-hidden="true">
-          <span style={{ width: `${scrollProgress}%` }} />
-        </div>
-        <nav className="shell nav-row" aria-label="Primary navigation">
+      <header className={`nav ${scrolled ? 'is-scrolled' : ''} ${navOpen ? 'is-open' : ''}`}>
+        <div className="nav-progress" aria-hidden="true" style={{ transform: `scaleX(${progress})` }} />
+        <nav className="wrap nav-row" aria-label="Primary navigation">
           <Brand />
-          <button
-            className="nav-burger"
-            type="button"
-            aria-label={navOpen ? 'Close navigation' : 'Open navigation'}
-            aria-expanded={navOpen}
-            aria-controls="primary-nav-links"
-            onClick={() => setNavOpen((value) => !value)}
-          >
-            {navOpen ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
-          </button>
 
-          <div id="primary-nav-links" className={`nav-links ${navOpen ? 'is-open' : ''}`}>
-            <a href="#story" onClick={() => setNavOpen(false)}>Story</a>
-            <a href="#rhythm" onClick={() => setNavOpen(false)}>Spotlight</a>
-            <a href="#how-it-works" onClick={() => setNavOpen(false)}>Hybrid RAG</a>
-            <a href="#privacy" onClick={() => setNavOpen(false)}>Privacy</a>
-            <a href="#product" onClick={() => setNavOpen(false)}>Workspace</a>
-            <a
-              className="nav-gh"
-              href={LINKS.source}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <Github size={16} aria-hidden="true" /> GitHub
+          <div id="nav-links" className="nav-links">
+            {NAV.map((item) => (
+              <a key={item.href} href={item.href} onClick={closeNav}>
+                {item.label}
+              </a>
+            ))}
+          </div>
+
+          <div className="nav-actions">
+            <a className="icon-btn" href={LINKS.source} {...external} aria-label="DocuSage on GitHub">
+              <Github size={17} aria-hidden="true" />
             </a>
-            <a
-              className="nav-cta"
-              href={LINKS.release}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
             >
+              {theme === 'dark' ? <Sun size={17} aria-hidden="true" /> : <Moon size={17} aria-hidden="true" />}
+            </button>
+            <a className="btn btn-ink btn-sm nav-cta" href={LINKS.release} {...external}>
               <Download size={15} aria-hidden="true" /> Download
             </a>
+            <button
+              type="button"
+              className="icon-btn nav-burger"
+              aria-label={navOpen ? 'Close navigation' : 'Open navigation'}
+              aria-expanded={navOpen}
+              aria-controls="nav-links"
+              onClick={() => setNavOpen((v) => !v)}
+            >
+              {navOpen ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
+            </button>
           </div>
         </nav>
       </header>
 
-      <main id="main-content">
-        {/* PROLOGUE: HERO + LIVE INTERACTIVE SANDBOX */}
-        <section className="hero-band" aria-labelledby="hero-heading">
-          <div className="shell hero-stack">
-            <div className="hero-header">
-              <div className="hero-copy">
-                <p className="kicker">
-                  <span className="kicker-dot" aria-hidden="true" />
-                  DocuSage v2.0.6 · Local-First Desktop AI
-                </p>
-                <h1 id="hero-heading">
-                  Ask your files. <em>Keep them yours.</em>
-                </h1>
-                <p className="hero-sub">
-                  36 formats. Hybrid SQLite RAG. Summon anywhere with{' '}
-                  <kbd className="inline-kbd">Alt+Space</kbd>.
-                </p>
+      <main id="main">
+        {/* ── Hero ── */}
+        <section className="hero" aria-labelledby="hero-title">
+          <div className="wrap">
+            <a className="kicker" href={LINKS.releaseNotes} {...external}>
+              <span className="kicker-tag">v{VERSION}</span>
+              Cleaner start-up, instant model switching
+              <ArrowRight size={14} aria-hidden="true" />
+            </a>
 
-                <div className="hero-actions">
-                  <a
-                    className="btn-primary"
-                    href={LINKS.release}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Download size={17} aria-hidden="true" />
+            <h1 id="hero-title" className="hero-title">
+              <span className="hero-line">Ask your files.</span>
+              <span className="hero-line">
+                <em>
+                  Keep them{' '}
+                  <span className="scribble">
+                    yours.
+                    <svg viewBox="0 0 300 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+                      <path d="M4 16 C 60 6, 120 4, 180 10 S 270 18, 296 8" pathLength={1} />
+                    </svg>
+                  </span>
+                </em>
+              </span>
+            </h1>
+
+            <div className="hero-row">
+              <p className="hero-lede">
+                DocuSage is a free desktop app that reads your PDFs, notes and code, answers your questions in plain
+                language, and shows you the exact lines every answer came from. It runs on your own computer — even
+                with the Wi-Fi off.
+              </p>
+
+              <div className="hero-actions">
+                <div className="ctas">
+                  <a className="btn btn-accent btn-lg" href={LINKS.release} {...external}>
+                    <Download size={18} aria-hidden="true" />
                     Download for Windows
                   </a>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => setSpotlightOpen(true)}
-                  >
-                    <Sparkles size={16} aria-hidden="true" />
-                    Try Alt+Space Live
-                  </button>
-                  <a
-                    className="btn-ghost"
-                    href={LINKS.source}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Github size={16} aria-hidden="true" />
-                    Source <ArrowRight size={15} aria-hidden="true" />
-                  </a>
-                </div>
-              </div>
-
-              <div className="hero-metrics" aria-label="DocuSage key metrics">
-                <div className="metric-card">
-                  <strong>229 MB</strong>
-                  <span>Fastest offline model</span>
-                </div>
-                <div className="metric-card">
-                  <strong>36</strong>
-                  <span>File formats</span>
-                </div>
-                <div className="metric-card">
-                  <strong>0 Bytes</strong>
-                  <span>Sent in offline mode</span>
-                </div>
-              </div>
-            </div>
-
-            <HeroSandbox onSummonSpotlight={() => setSpotlightOpen(true)} />
-          </div>
-        </section>
-
-        {/* CHAPTER 01: VISUAL STORYTELLING — BEFORE / AFTER */}
-        <section className="story-band" id="story" aria-labelledby="story-heading">
-          <div className="shell">
-            <div className="section-head-split">
-              <div>
-                <p className="chapter-tag">Chapter 01 · The Problem</p>
-                <h2 id="story-heading">
-                  The answer is on your disk. <em>Finding it breaks flow.</em>
-                </h2>
-              </div>
-
-              <div className="story-switch" role="group" aria-label="Story state toggle">
-                <button
-                  type="button"
-                  className={!storySolved ? 'active' : ''}
-                  aria-pressed={!storySolved}
-                  onClick={() => setStorySolved(false)}
-                >
-                  Without DocuSage
-                </button>
-                <button
-                  type="button"
-                  className={storySolved ? 'active' : ''}
-                  aria-pressed={storySolved}
-                  onClick={() => setStorySolved(true)}
-                >
-                  With DocuSage 2.0
-                </button>
-              </div>
-            </div>
-
-            <div className="story-grid" aria-live="polite">
-              {STORY_MOMENTS.map((moment) => (
-                <article
-                  key={moment.id}
-                  className={`story-card ${storySolved ? 'is-solved' : ''}`}
-                >
-                  <div className="story-card-top">
-                    <span className="story-num">{moment.num}</span>
-                    <span className="story-pill">
-                      {storySolved ? 'Solved' : 'Friction'}
+                  <button type="button" className="btn btn-ghost btn-lg" onClick={openSpotlight}>
+                    <Sparkles size={17} aria-hidden="true" />
+                    Try the live demo
+                    <span className="keys keys-inline" aria-hidden="true">
+                      <kbd>Alt</kbd>
+                      <kbd>Space</kbd>
                     </span>
-                  </div>
-                  <div className="story-art">
-                    <img
-                      src={storySolved ? moment.reliefImage : moment.image}
-                      alt={moment.alt}
-                      width="320"
-                      height="320"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </div>
-                  <h3>{storySolved ? moment.reliefTitle : moment.title}</h3>
-                  <p>{storySolved ? moment.reliefCaption : moment.caption}</p>
-                </article>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* CHAPTER 02: THE SHIFT — INTERACTIVE SPOTLIGHT RHYTHM */}
-        <section className="rhythm-band" id="rhythm" aria-labelledby="rhythm-heading">
-          <div className="shell">
-            <div className="section-head-dark">
-              <p className="chapter-tag light">Chapter 02 · The Shift</p>
-              <h2 id="rhythm-heading">
-                Invisible in the tray. <em>Instant at your cursor.</em>
-              </h2>
-            </div>
-
-            <div className="rhythm-layout">
-              <div className="rhythm-steps" role="tablist" aria-label="Desktop assistant lifecycle">
-                {RHYTHM_STEPS.map((step, index) => {
-                  const selected = index === rhythmIndex;
-                  return (
-                    <button
-                      key={step.id}
-                      type="button"
-                      role="tab"
-                      id={`rhythm-tab-${step.id}`}
-                      aria-selected={selected}
-                      aria-controls={`rhythm-panel-${step.id}`}
-                      className={`rhythm-step ${selected ? 'is-active' : ''}`}
-                      onClick={() => setRhythmIndex(index)}
-                    >
-                      <span className="rhythm-num">{step.num}</span>
-                      <span className="rhythm-text">
-                        <strong>{step.title}</strong>
-                        <small>{step.line}</small>
-                      </span>
-                      <kbd className="rhythm-key">{step.keycap}</kbd>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div
-                className="rhythm-stage"
-                role="tabpanel"
-                id={`rhythm-panel-${activeRhythm.id}`}
-                aria-labelledby={`rhythm-tab-${activeRhythm.id}`}
-              >
-                <div className="rhythm-stage-head">
-                  <span className="stage-chip">{activeRhythm.stageBadge}</span>
-                  <button
-                    type="button"
-                    className="stage-try-btn"
-                    onClick={() => setSpotlightOpen(true)}
-                  >
-                    Launch Simulator <ArrowRight size={14} aria-hidden="true" />
                   </button>
                 </div>
-
-                <div className="rhythm-visual-canvas">
-                  <div className="mascot-medallion">
-                    <img
-                      src={activeRhythm.mascot}
-                      alt={activeRhythm.mascotAlt}
-                      width="240"
-                      height="240"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </div>
-                  <div className="rhythm-caption">
-                    <h3>{activeRhythm.stageTitle}</h3>
-                    <p>{activeRhythm.stageDetail}</p>
-                  </div>
-                </div>
+                <ul className="hero-facts" aria-label="At a glance">
+                  <li>Free &amp; open source</li>
+                  <li>No account</li>
+                  <li>No tracking</li>
+                  <li>Windows 10 &amp; 11</li>
+                </ul>
               </div>
+            </div>
+          </div>
+
+          <div className="wrap hero-desk" data-reveal>
+            <p className="desk-caption">
+              <span aria-hidden="true">↓</span> This is a working demo. Pick a file, then flip between offline and cloud.
+            </p>
+            <HeroDesk />
+          </div>
+        </section>
+
+        {/* ── Ledger ── */}
+        <section className="ledger" aria-label="DocuSage in numbers">
+          <ul className="wrap ledger-row">
+            <li data-reveal>
+              <strong>36</strong>
+              <span>
+                file formats, up to 50 MB each
+                <Ref id="formats" />
+              </span>
+            </li>
+            <li data-reveal>
+              <strong>229 MB</strong>
+              <span>
+                smallest offline model
+                <Ref id="models" />
+              </span>
+            </li>
+            <li data-reveal>
+              <strong>0 bytes</strong>
+              <span>sent anywhere in offline mode</span>
+            </li>
+            <li data-reveal>
+              <strong>4</strong>
+              <span>
+                models answering side by side
+                <Ref id="compare" />
+              </span>
+            </li>
+          </ul>
+        </section>
+
+        {/* ── § 1 How it works ── */}
+        <section className="section" id="how" aria-labelledby="how-title">
+          <div className="wrap">
+            <SectionHead n={1} label="How it works" id="how-title">
+              Three steps. <em>Nothing to learn.</em>
+            </SectionHead>
+            <div data-reveal>
+              <HowItWorks />
             </div>
           </div>
         </section>
 
-        {/* CHAPTER 03: UNDER THE HOOD — INTERACTIVE SMART CONTEXT & HYBRID RAG */}
-        <section className="pipeline-band" id="how-it-works" aria-labelledby="pipeline-heading">
-          <div className="shell">
-            <div className="section-head">
-              <p className="chapter-tag">Chapter 03 · Smart Context</p>
-              <h2 id="pipeline-heading">
-                One SQLite engine. <em>Zero guesswork.</em>
-              </h2>
-              <p className="section-sub">
-                Pick a file or slide the size — watch DocuSage route automatically.
-              </p>
-            </div>
-
-            <PipelineLab />
-          </div>
-        </section>
-
-        {/* CHAPTER 04: PRIVACY BOUNDARY */}
-        <section className="privacy-band" id="privacy" aria-labelledby="privacy-heading">
-          <div className="shell">
-            <div className="section-head centered">
-              <p className="chapter-tag">Chapter 04 · Privacy Boundary</p>
-              <h2 id="privacy-heading">
-                Your files stay home. <em>Always.</em>
-              </h2>
-              <p className="section-sub">
-                Flip the switch to inspect exactly what stays on disk and what crosses the wire.
-              </p>
-            </div>
-
-            <PrivacyVault />
-          </div>
-        </section>
-
-        {/* CHAPTER 05: INTERACTIVE PRODUCT WORKSPACE GALLERY */}
-        <section className="product-band" id="product" aria-labelledby="product-heading">
-          <div className="shell">
-            <div className="section-head-split">
-              <div>
-                <p className="chapter-tag">Chapter 05 · Inside DocuSage</p>
-                <h2 id="product-heading">
-                  Fast for a question. <em>Built for deep work.</em>
-                </h2>
-              </div>
-
-              <div className="gallery-tabs" role="tablist" aria-label="Desktop app views">
-                {GALLERY_TABS.map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    id={`gallery-tab-${tab.id}`}
-                    aria-selected={tab.id === activeGallery.id}
-                    aria-controls={`gallery-panel-${tab.id}`}
-                    className={tab.id === activeGallery.id ? 'active' : ''}
-                    onClick={() => setGalleryTabId(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div
-              className={`gallery-stage gallery-theme-${activeGallery.hasThemeSwitch ? previewTheme : 'light'}`}
-              role="tabpanel"
-              id={`gallery-panel-${activeGallery.id}`}
-              aria-labelledby={`gallery-tab-${activeGallery.id}`}
+        {/* ── § 2 Under the hood ── */}
+        <section className="section section-alt" id="search" aria-labelledby="search-title">
+          <div className="wrap">
+            <SectionHead
+              n={2}
+              label="Under the hood"
+              id="search-title"
+              lead={
+                <>
+                  Up to 12,000 characters
+                  <Ref id="routing" />, DocuSage hands the model every word. Past that, it searches for the passages
+                  that matter — by keyword and by meaning — so even a long thesis gets a focused answer. Drag the slider
+                  to watch it decide.
+                </>
+              }
             >
-              <div className="gallery-toolbar">
-                <p>{activeGallery.caption}</p>
-                {activeGallery.hasThemeSwitch && (
-                  <div className="theme-toggle" role="group" aria-label="Workspace screenshot theme">
-                    <button
-                      type="button"
-                      className={previewTheme === 'light' ? 'active' : ''}
-                      aria-pressed={previewTheme === 'light'}
-                      onClick={() => setPreviewTheme('light')}
-                    >
-                      <Sun size={14} aria-hidden="true" /> Light
-                    </button>
-                    <button
-                      type="button"
-                      className={previewTheme === 'dark' ? 'active' : ''}
-                      aria-pressed={previewTheme === 'dark'}
-                      onClick={() => setPreviewTheme('dark')}
-                    >
-                      <Moon size={14} aria-hidden="true" /> Dark
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <a
-                href={galleryImageSrc}
-                target="_blank"
-                rel="noreferrer"
-                className="gallery-image-link"
-                aria-label={`Open full-size ${activeGallery.label} capture`}
-              >
-                <img
-                  src={galleryImageSrc}
-                  alt={activeGallery.alt}
-                  width="1440"
-                  height="1000"
-                  loading="lazy"
-                  decoding="async"
-                />
-              </a>
-            </div>
-
-            <div className="highlights-grid" aria-label="DocuSage 2.0 capabilities">
-              {V2_HIGHLIGHTS.map((item, idx) => {
-                const Icon = HIGHLIGHT_ICONS[idx] ?? Sparkles;
-                return (
-                  <article key={item.title} className="highlight-tile">
-                    <span className="tile-icon">
-                      <Icon size={19} aria-hidden="true" />
-                    </span>
-                    <h3>{item.title}</h3>
-                    <p>{item.detail}</p>
-                  </article>
-                );
-              })}
+              Short files are read whole. <em>Long ones are searched.</em>
+            </SectionHead>
+            <div data-reveal>
+              <SmartSearch />
             </div>
           </div>
         </section>
 
-        {/* COMPACT FAQ */}
-        <section className="faq-band" id="faq" aria-labelledby="faq-heading">
-          <div className="shell faq-shell">
-            <div className="faq-intro">
-              <p className="chapter-tag">Before you install</p>
-              <h2 id="faq-heading">
-                Short answers. <em>No fine print.</em>
-              </h2>
+        {/* ── § 3 Features ── */}
+        <section className="section" id="features" aria-labelledby="features-title">
+          <div className="wrap">
+            <SectionHead n={3} label="Features" id="features-title">
+              Quick enough for a question. <em>Deep enough for a thesis.</em>
+            </SectionHead>
+            <Features onOpenSpotlight={openSpotlight} />
+          </div>
+        </section>
+
+        {/* ── § 4 Privacy ── */}
+        <section className="section section-night" id="privacy" aria-labelledby="privacy-title">
+          <div className="wrap privacy">
+            <div className="privacy-intro">
+              <SectionHead
+                n={4}
+                label="Privacy"
+                id="privacy-title"
+                lead="Flip the switch to see exactly what stays on your computer, and what doesn’t."
+              >
+                Private by default. <em>Honest about the rest.</em>
+              </SectionHead>
+              <figure className="sticker" data-reveal>
+                <img src={IMAGES.privacyMascot} alt="" width="200" height="200" loading="lazy" decoding="async" />
+              </figure>
             </div>
-            <div className="faq-list">
+            <div data-reveal>
+              <PrivacyBoundary />
+            </div>
+          </div>
+        </section>
+
+        {/* ── § 5 Tour ── */}
+        <section className="section" id="tour" aria-labelledby="tour-title">
+          <div className="wrap">
+            <SectionHead n={5} label="Take a look" id="tour-title">
+              A calm place to think. <em>Nothing extra.</em>
+            </SectionHead>
+            <div data-reveal>
+              <Tour />
+            </div>
+          </div>
+        </section>
+
+        {/* ── § 6 FAQ ── */}
+        <section className="section section-alt" id="faq" aria-labelledby="faq-title">
+          <div className="wrap faq">
+            <div className="faq-intro">
+              <SectionHead
+                n={6}
+                label="Questions"
+                id="faq-title"
+                lead={
+                  <>
+                    Still curious?{' '}
+                    <a href={LINKS.issues} {...external}>
+                      Ask on GitHub
+                    </a>
+                    .
+                  </>
+                }
+              >
+                Short answers. <em>No fine print.</em>
+              </SectionHead>
+              <img
+                className="faq-art"
+                src={IMAGES.researchMascot}
+                alt=""
+                width="220"
+                height="220"
+                loading="lazy"
+                decoding="async"
+                data-reveal
+              />
+            </div>
+            <div className="faq-list" data-reveal>
               {FAQ_ITEMS.map((item) => (
                 <details key={item.q}>
-                  <summary>{item.q}</summary>
+                  <summary>
+                    {item.q}
+                    <span className="faq-icon" aria-hidden="true" />
+                  </summary>
                   <p>{item.a}</p>
                 </details>
               ))}
@@ -489,69 +373,97 @@ function MarketingSite() {
           </div>
         </section>
 
-        {/* EPILOGUE: FINAL CTA */}
-        <section className="cta-band" id="install" aria-labelledby="install-heading">
-          <div className="shell cta-layout">
-            <div className="cta-copy">
-              <p className="chapter-tag light">Windows x64 · Open Source</p>
-              <h2 id="install-heading">
-                Ready in ten seconds. <em>Private forever.</em>
-              </h2>
-              <div className="cta-actions">
-                <a
-                  className="btn-light"
-                  href={LINKS.release}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <Download size={17} aria-hidden="true" /> Get Latest Release
-                </a>
-                <a
-                  className="btn-outline-light"
-                  href={LINKS.releaseNotes}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  v2.0.6 Notes <ArrowRight size={15} aria-hidden="true" />
-                </a>
+        {/* ── Download ── */}
+        <section className="section cta" id="download" aria-labelledby="cta-title">
+          <div className="wrap">
+            <div className="cta-panel" data-reveal>
+              <div className="cta-copy">
+                <h2 id="cta-title">
+                  Ready in a minute. <em>Private for good.</em>
+                </h2>
+                <p>Free for Windows 10 and 11. No sign-up, no tracking, no catch.</p>
+                <div className="ctas">
+                  <a className="btn btn-accent btn-lg" href={LINKS.release} {...external}>
+                    <Download size={18} aria-hidden="true" /> Get DocuSage {VERSION}
+                  </a>
+                  <a className="btn btn-ghost-night btn-lg" href={LINKS.source} {...external}>
+                    <Github size={17} aria-hidden="true" /> View the source
+                  </a>
+                </div>
+                <figure className="sticker sticker-sm cta-art">
+                  <img src={IMAGES.teachingMascot} alt="" width="120" height="120" loading="lazy" decoding="async" />
+                </figure>
               </div>
+              <ol className="cta-steps">
+                {INSTALL_STEPS.map((step, i) => (
+                  <li key={step.title}>
+                    <span className="cta-n" aria-hidden="true">
+                      {i + 1}
+                    </span>
+                    <div>
+                      <strong>{step.title}</strong>
+                      <p>{step.line}</p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
             </div>
+          </div>
+        </section>
 
-            <ol className="install-rail">
-              {INSTALL_STEPS.map((step) => (
-                <li key={step.num}>
-                  <span className="step-num">{step.num}</span>
-                  <div>
-                    <strong>{step.title}</strong>
-                    <p>{step.line}</p>
-                  </div>
-                </li>
-              ))}
-            </ol>
+        {/* ── Sources ── */}
+        <section className="sources" id="sources" aria-labelledby="sources-title">
+          <div className="wrap sources-grid">
+            <div>
+              <h2 id="sources-title">Sources</h2>
+              <p>
+                DocuSage cites its answers, so this page cites its claims. Every number above links to the code that
+                makes it true.
+              </p>
+            </div>
+            <SourcesList />
           </div>
         </section>
       </main>
 
-      <footer className="ds-footer">
-        <div className="shell footer-row">
+      <footer className="footer">
+        <div className="wrap footer-row">
           <div className="footer-brand">
             <Brand />
-            <p>Private document intelligence for your desktop.</p>
+            <p>Private answers from your own files.</p>
           </div>
-          <nav className="footer-links" aria-label="Footer links">
-            <a href={LINKS.release} target="_blank" rel="noreferrer">Download</a>
-            <a href={LINKS.source} target="_blank" rel="noreferrer">GitHub</a>
-            <a href={LINKS.releaseNotes} target="_blank" rel="noreferrer">Release Notes</a>
-            <a href={LINKS.docs} target="_blank" rel="noreferrer">Docs</a>
+          <nav className="footer-links" aria-label="Footer">
+            <a href={LINKS.release} {...external}>
+              Download
+            </a>
+            <a href={LINKS.releaseNotes} {...external}>
+              Release notes
+            </a>
+            <a href={LINKS.docs} {...external}>
+              Documentation
+            </a>
+            <a href={LINKS.source} {...external}>
+              Source code
+            </a>
+            <a href={LINKS.issues} {...external}>
+              Report an issue
+            </a>
           </nav>
-          <p className="footer-credit">
-            Built by{' '}
-            <a href={LINKS.portfolio} target="_blank" rel="noreferrer">
+        </div>
+        <div className="wrap footer-base">
+          <p>
+            DocuSage {VERSION} · Made by{' '}
+            <a href={LINKS.portfolio} {...external}>
               Waqar Ahmed
             </a>
           </p>
+          <p>This page sets no cookies, runs no analytics and loads nothing from other sites.</p>
         </div>
       </footer>
+
+      <a className={`to-top ${showTop ? 'is-shown' : ''}`} href="#top" aria-label="Back to top" tabIndex={showTop ? 0 : -1}>
+        <ArrowUp size={18} aria-hidden="true" />
+      </a>
 
       <SpotlightModal open={spotlightOpen} onClose={() => setSpotlightOpen(false)} />
     </div>
