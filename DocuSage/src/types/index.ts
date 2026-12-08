@@ -74,7 +74,6 @@ export type LocalSetupStage =
   | 'idle'
   | 'downloading'
   | 'paused'
-  | 'installingRuntime'
   | 'loadingModel'
   | 'ready'
   | 'error';
@@ -202,16 +201,6 @@ export type LocalRuntimeStatus = {
   engineMode?: string;
   logPath?: string | null;
   lastError?: string | null;
-};
-
-export type RuntimeDownloadProgress = {
-  stage: string;
-  assetName: string;
-  downloaded: number;
-  total: number;
-  percent: number;
-  done: boolean;
-  error: string | null;
 };
 
 export type DownloadProgress = {

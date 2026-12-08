@@ -92,8 +92,6 @@ export const LocalRuntimeTab: React.FC = () => {
   const closeSettings = useUiStore((s) => s.closeSettings);
 
   const runtimeStatus = useProviderStore((s) => s.runtimeStatus);
-  const runtimeProgress = useProviderStore((s) => s.runtimeProgress);
-  const isInstallingRuntime = useProviderStore((s) => s.isInstallingRuntime);
   const isConnectingModel = useProviderStore((s) => s.isConnectingModel);
   const isTestingLocalModel = useProviderStore((s) => s.isTestingLocalModel);
   const localTestResult = useProviderStore((s) => s.localTestResult);
@@ -105,10 +103,8 @@ export const LocalRuntimeTab: React.FC = () => {
   const isLocalBusy =
     isConnectingModel ||
     isTestingLocalModel ||
-    isInstallingRuntime ||
     Boolean(runtimeStatus.loading);
 
-  const installRuntime = useProviderStore((s) => s.installRuntime);
   const setActiveProvider = useProviderStore((s) => s.setActiveProvider);
   const connectLocalModel = useProviderStore((s) => s.connectLocalModel);
   const disconnectLocalModel = useProviderStore((s) => s.disconnectLocalModel);
@@ -570,55 +566,7 @@ export const LocalRuntimeTab: React.FC = () => {
           </div>
         </div>
 
-        {runtimeProgress && !runtimeProgress.done && (
-          <div className="space-y-1">
-            <div className="flex justify-between text-[11px]">
-              <span className="truncate">
-                {runtimeProgress.stage === 'starting'
-                  ? `Loading model: ${runtimeProgress.assetName}`
-                  : runtimeProgress.assetName
-                  ? `${runtimeProgress.stage}: ${runtimeProgress.assetName}`
-                  : `${runtimeProgress.stage}…`}
-              </span>
-              <span className="font-mono">{runtimeProgress.percent.toFixed(0)}%</span>
-            </div>
-            <div className={`h-1.5 rounded-full overflow-hidden ${theme.progressTrack}`}>
-              <div
-                className="h-full bg-emerald-500 transition-all"
-                style={{ width: `${Math.min(100, runtimeProgress.percent)}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {runtimeProgress?.done && runtimeProgress.error && (
-          <div className={`rounded-xl border px-3 py-2 text-[11.5px] ${theme.dangerSoft}`}>
-            <div className="font-semibold">Runtime setup error</div>
-            <div className="opacity-90 break-words">{runtimeProgress.error}</div>
-          </div>
-        )}
-
         <div className="flex flex-wrap items-center gap-2">
-          {!runtimeStatus.installed && (
-            <button
-              type="button"
-              disabled={isInstallingRuntime}
-              onClick={() => void installRuntime()}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 ${theme.accent}`}
-            >
-              {isInstallingRuntime ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {isInstallingRuntime
-                  ? 'Preparing Runtime…'
-                  : `Install Local Runtime (${runtimeStatus.detectedBackend})`}
-              </span>
-            </button>
-          )}
-
           {downloadedModels.length > 0 && (
             <button
               type="button"
@@ -1041,7 +989,7 @@ export const LocalRuntimeTab: React.FC = () => {
                     >
                       <button
                         type="button"
-                        disabled={isActive || isConnectingModel || isInstallingRuntime}
+                        disabled={isActive || isConnectingModel}
                         onClick={() => void downloadAndSetupLocalModel(entry)}
                         className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors disabled:opacity-55 ${
                           isActive

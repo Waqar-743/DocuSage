@@ -46,7 +46,7 @@ export const MAJOR_CLOUD_PROVIDERS: MajorCloudProviderMeta[] = [
   },
 ];
 
-export const CURATED_PROVIDER_MODELS: Record<MajorCloudProviderKind, ProviderModelInfo[]> = {
+const CURATED_PROVIDER_MODELS: Record<MajorCloudProviderKind, ProviderModelInfo[]> = {
   anthropic: [
     { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
     { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },

@@ -18,7 +18,6 @@ import type {
   AssistantWindowMode,
   ContextTelemetry,
   DownloadProgress,
-  RuntimeDownloadProgress,
 } from './types';
 import './App.css';
 
@@ -40,7 +39,6 @@ export default function App() {
 
   const hydrateProviders = useProviderStore((s) => s.hydrateProviders);
   const updateDownloadProgress = useProviderStore((s) => s.updateDownloadProgress);
-  const updateRuntimeProgress = useProviderStore((s) => s.updateRuntimeProgress);
   const restartLocalEngine = useProviderStore((s) => s.restartLocalEngine);
 
   const hydrateDocuments = useDocumentStore((s) => s.hydrateDocuments);
@@ -81,9 +79,6 @@ export default function App() {
         }),
         listen<DownloadProgress>('download-progress', (e) => {
           updateDownloadProgress(e.payload);
-        }),
-        listen<RuntimeDownloadProgress>('runtime-download-progress', (e) => {
-          updateRuntimeProgress(e.payload);
         }),
         listen<AssistantWindowMode>('assistant-window-mode', (e) => {
           void setWindowMode(e.payload, false);
@@ -138,7 +133,6 @@ export default function App() {
     setDraggingFiles,
     setWindowMode,
     updateDownloadProgress,
-    updateRuntimeProgress,
   ]);
 
   // Global keyboard workflows (Ctrl+K, Ctrl+/, Ctrl+Shift+V, Ctrl+N, Shift++/Shift+-, Escape)

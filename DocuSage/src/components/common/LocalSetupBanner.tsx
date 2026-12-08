@@ -46,7 +46,6 @@ export const LocalSetupBanner: React.FC<{
 
   const isWorking =
     localSetup.stage === 'downloading' ||
-    localSetup.stage === 'installingRuntime' ||
     localSetup.stage === 'loadingModel';
   const isReady = localSetup.stage === 'ready';
   const isError = localSetup.stage === 'error';

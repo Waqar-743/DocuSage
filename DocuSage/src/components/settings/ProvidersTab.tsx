@@ -513,7 +513,7 @@ export const ProvidersTab: React.FC = () => {
                     </div>
                     <div className={`text-[11px] mt-0.5 truncate ${theme.textMuted}`}>
                       {p.provider === 'local'
-                        ? 'Built-in llama-server sidecar (100% offline GGUF)'
+                        ? 'Built-in isolated llama.cpp engine (100% offline GGUF)'
                         : `${p.model ?? 'No model'} · ${p.baseUrl ?? ''}`}
                     </div>
                   </div>

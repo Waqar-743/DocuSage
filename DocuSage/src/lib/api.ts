@@ -15,7 +15,6 @@ import type {
   LocalRuntimeStatus,
   PartialDownload,
   ProviderList,
-  ProviderModelInfo,
   ProviderTestResult,
   RagConfig,
 } from '../types';
@@ -36,7 +35,6 @@ export type {
   LocalRuntimeStatus,
   PartialDownload,
   ProviderList,
-  ProviderModelInfo,
   ProviderTestResult,
   ProviderVerificationStatus,
   RagConfig,
@@ -158,17 +156,6 @@ export async function stopChat(requestId: string): Promise<void> {
   await invoke<void>('stop_chat', { requestId });
 }
 
-// Legacy compatibility wrappers
-export async function chatGeneral(prompt: string, history: ChatHistoryMessage[], requestId: string): Promise<string> {
-  const res = await chatSend({ prompt, history, requestId, attachedPaths: [], providerId: 'local' });
-  return res.reply;
-}
-
-export async function chatRag(prompt: string, history: ChatHistoryMessage[], requestId: string, sourcePath: string): Promise<string> {
-  const res = await chatSend({ prompt, history, requestId, attachedPaths: [sourcePath], providerId: 'local' });
-  return res.reply;
-}
-
 // ── Multi-Format Document Pipeline & SQLite Hybrid Store ────────────────────
 
 export async function getAllowedExtensions(): Promise<string[]> {
@@ -202,7 +189,7 @@ export async function listIndexedDocuments(): Promise<IndexedDocument[]> {
   return invoke<IndexedDocument[]>('list_indexed_documents');
 }
 
-// ── On-demand Local Runtime (`llama-server`) & GGUF Models ──────────────────
+// ── Built-in Isolated Local Engine (`llama.cpp`) & GGUF Models ──────────────
 
 export async function getLocalRuntimeStatus(): Promise<LocalRuntimeStatus> {
   if (!isTauri()) {
@@ -226,22 +213,6 @@ export async function getLocalRuntimeStatus(): Promise<LocalRuntimeStatus> {
     };
   }
   return invoke<LocalRuntimeStatus>('get_local_runtime_status');
-}
-
-export async function installLocalRuntime(preferredBackend?: string): Promise<LocalRuntimeStatus> {
-  if (!isTauri()) {
-    await mockDelay(800);
-    return getLocalRuntimeStatus();
-  }
-  return invoke<LocalRuntimeStatus>('install_local_runtime', { preferredBackend: preferredBackend ?? null });
-}
-
-export async function loadModel(path?: string): Promise<string> {
-  if (!isTauri()) {
-    await mockDelay(300);
-    return 'Model loaded (browser preview)';
-  }
-  return invoke<string>('load_model', { path: path ?? null });
 }
 
 export async function downloadModel(
@@ -420,19 +391,9 @@ export async function hideAssistantWindow(): Promise<void> {
   await invoke<void>('hide_assistant_window');
 }
 
-export async function showAssistantWindow(): Promise<void> {
-  if (!isTauri()) return;
-  await invoke<void>('show_assistant_window');
-}
-
 export async function setAssistantWindowMode(windowMode: AssistantWindowMode): Promise<AssistantWindowMode> {
   if (!isTauri()) return windowMode;
   return invoke<AssistantWindowMode>('set_assistant_window_mode', { windowMode });
-}
-
-export async function cycleAssistantWindowMode(): Promise<AssistantWindowMode> {
-  if (!isTauri()) return 'dashboard';
-  return invoke<AssistantWindowMode>('cycle_assistant_window_mode');
 }
 
 export async function checkForUpdates(): Promise<string> {
@@ -508,9 +469,4 @@ export async function testAiProviderConnection(providerId: string): Promise<Prov
     };
   }
   return invoke<ProviderTestResult>('test_ai_provider_connection', { providerId });
-}
-
-export async function fetchAiProviderModels(providerId: string): Promise<ProviderModelInfo[]> {
-  if (!isTauri()) return [];
-  return invoke<ProviderModelInfo[]>('fetch_ai_provider_models', { providerId });
 }

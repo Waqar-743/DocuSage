@@ -20,7 +20,6 @@ import type {
   ProviderTestResult,
   ProviderVerificationStatus,
   RagConfig,
-  RuntimeDownloadProgress,
 } from '../types';
 import { useUiStore } from './useUiStore';
 
@@ -41,12 +40,10 @@ type ProviderState = {
   connectedModel: string | null;
   modelsDir: string;
   runtimeStatus: LocalRuntimeStatus;
-  runtimeProgress: RuntimeDownloadProgress | null;
   modelDownloads: Record<string, DownloadProgress>;
   ragConfig: RagConfig;
   isConnectingModel: boolean;
   isConnectingEmbedding: boolean;
-  isInstallingRuntime: boolean;
   isTestingLocalModel: boolean;
   localTestResult: LocalModelTestResult | null;
   localSetup: LocalSetupState;
@@ -63,7 +60,6 @@ type ProviderState = {
   clearCloudProviderKey: (providerId: string) => Promise<void>;
   deleteProvider: (providerId: string) => Promise<void>;
   verifyAndFetchModels: (providerId: string) => Promise<ProviderTestResult>;
-  installRuntime: (preferredBackend?: string) => Promise<LocalRuntimeStatus | null>;
   connectLocalModel: (filePath: string) => Promise<boolean>;
   connectLocalEmbeddingModel: (filePath: string) => Promise<boolean>;
   disconnectLocalModel: () => Promise<void>;
@@ -80,14 +76,13 @@ type ProviderState = {
   dismissLocalSetup: () => void;
   deleteLocalModel: (filePath: string) => Promise<void>;
   updateDownloadProgress: (progress: DownloadProgress) => void;
-  updateRuntimeProgress: (progress: RuntimeDownloadProgress) => void;
   saveRagConfig: (config: RagConfig) => Promise<boolean>;
   resetRagConfig: () => Promise<boolean>;
 };
 
 const DEFAULT_RUNTIME_STATUS: LocalRuntimeStatus = {
-  installed: false,
-  binaryPath: null,
+  installed: true,
+  binaryPath: 'built-in (isolated llama.cpp worker)',
   running: false,
   port: null,
   baseUrl: null,
@@ -96,9 +91,9 @@ const DEFAULT_RUNTIME_STATUS: LocalRuntimeStatus = {
   embeddingRunning: false,
   embeddingPort: null,
   embeddingModel: null,
-  detectedBackend: 'cpu',
+  detectedBackend: 'isolated-cpu',
   platformSummary: 'desktop',
-  version: null,
+  version: 'llama.cpp (isolated worker)',
 };
 
 const IDLE_LOCAL_SETUP: LocalSetupState = {
@@ -110,11 +105,6 @@ const IDLE_LOCAL_SETUP: LocalSetupState = {
   message: '',
   error: null,
 };
-
-function isMissingRuntimeError(errText: string): boolean {
-  const lower = errText.toLowerCase();
-  return lower.includes('llama-server') && lower.includes('not installed');
-}
 
 function classifyTestStatus(res: ProviderTestResult): ProviderVerificationStatus {
   if (res.status) return res.status;
@@ -136,23 +126,6 @@ function classifyTestStatus(res: ProviderTestResult): ProviderVerificationStatus
   return 'connectionError';
 }
 
-function notifyMissingRuntime() {
-  useUiStore.getState().pushToast(
-    'error',
-    "Built-in llama-server runtime is not installed yet. Install it to run local GGUF models.",
-    {
-      dedupeKey: 'local-runtime-missing',
-      action: {
-        label: 'Install Runtime',
-        onClick: () => {
-          useUiStore.getState().openSettings('localRuntime');
-          void useProviderStore.getState().installRuntime();
-        },
-      },
-    },
-  );
-}
-
 export const useProviderStore = create<ProviderState>((set, get) => ({
   providers: [],
   activeProviderId: 'local',
@@ -164,12 +137,10 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
   connectedModel: null,
   modelsDir: '',
   runtimeStatus: DEFAULT_RUNTIME_STATUS,
-  runtimeProgress: null,
   modelDownloads: {},
   ragConfig: { ...api.RAG_CONFIG_DEFAULTS, embedding: { ...api.RAG_CONFIG_DEFAULTS.embedding } },
   isConnectingModel: false,
   isConnectingEmbedding: false,
-  isInstallingRuntime: false,
   isTestingLocalModel: false,
   localTestResult: null,
   localSetup: IDLE_LOCAL_SETUP,
@@ -449,130 +420,8 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     }
   },
 
-  installRuntime: async (preferredBackend) => {
-    if (get().isInstallingRuntime) return null;
-    set({ isInstallingRuntime: true, runtimeProgress: null });
-    try {
-      const status = await api.installLocalRuntime(preferredBackend);
-      const downloaded = await api.listDownloadedModels().catch(() => get().downloadedModels);
-      set({ runtimeStatus: status, downloadedModels: downloaded });
-
-      // Automatically start a downloaded chat GGUF model if none is running yet
-      // so clicking "Install Local Runtime" leaves Local AI immediately ready to chat.
-      if (status.installed && !status.running && downloaded.length > 0) {
-        const currentConnected = get().connectedModel;
-        const preferredChat =
-          downloaded.find((m) => currentConnected && m.filename === currentConnected) ??
-          downloaded.find((m) => {
-            const lower = m.filename.toLowerCase();
-            return !lower.includes('embed') && !lower.includes('bge-');
-          }) ??
-          downloaded[0];
-
-        if (preferredChat) {
-          set({
-            isConnectingModel: true,
-            runtimeProgress: {
-              stage: 'starting',
-              assetName: preferredChat.filename,
-              downloaded: 0,
-              total: 0,
-              percent: 100,
-              done: false,
-              error: null,
-            },
-          });
-          try {
-            await api.connectModel(preferredChat.path);
-            const [freshStatus, connected] = await Promise.all([
-              api.getLocalRuntimeStatus().catch(() => status),
-              api.getConnectedModel().catch(() => preferredChat.filename),
-            ]);
-            const resolvedModel = connected ?? freshStatus.loadedModel ?? preferredChat.filename;
-            set({
-              runtimeStatus: freshStatus,
-              connectedModel: resolvedModel,
-              isInstallingRuntime: false,
-              isConnectingModel: false,
-              localTestResult: null,
-              runtimeProgress: {
-                stage: 'ready',
-                assetName: preferredChat.filename,
-                downloaded: 0,
-                total: 0,
-                percent: 100,
-                done: true,
-                error: null,
-              },
-            });
-            useUiStore.getState().pushToast(
-              'success',
-              `Installed llama-server (${freshStatus.version ?? freshStatus.detectedBackend}) and started ${resolvedModel}.`,
-              { dedupeKey: 'local-runtime-installed' },
-            );
-            return freshStatus;
-          } catch (startErr) {
-            const errMsg = String(startErr);
-            set({
-              isInstallingRuntime: false,
-              isConnectingModel: false,
-              runtimeProgress: {
-                stage: 'error',
-                assetName: preferredChat.filename,
-                downloaded: 0,
-                total: 0,
-                percent: 100,
-                done: true,
-                error: errMsg,
-              },
-            });
-            useUiStore.getState().pushToast(
-              'error',
-              `Installed llama-server, but failed to start ${preferredChat.filename}: ${errMsg}`,
-              { dedupeKey: 'local-runtime-start-error' },
-            );
-            return status;
-          }
-        }
-      }
-
-      set({ isInstallingRuntime: false });
-      useUiStore.getState().pushToast(
-        'success',
-        `Installed llama-server (${status.version ?? status.detectedBackend}).`,
-        { dedupeKey: 'local-runtime-installed' },
-      );
-      return status;
-    } catch (err) {
-      const errMsg = String(err);
-      set((s) => ({
-        isInstallingRuntime: false,
-        isConnectingModel: false,
-        runtimeProgress: s.runtimeProgress
-          ? { ...s.runtimeProgress, stage: 'error', done: true, error: errMsg }
-          : {
-              stage: 'error',
-              assetName: '',
-              downloaded: 0,
-              total: 0,
-              percent: 0,
-              done: true,
-              error: errMsg,
-            },
-      }));
-      useUiStore.getState().pushToast('error', `Runtime install failed: ${errMsg}`, {
-        dedupeKey: 'local-runtime-install-error',
-      });
-      return null;
-    }
-  },
-
   connectLocalModel: async (filePath) => {
     if (get().isConnectingModel || get().isTestingLocalModel) return false;
-    if (!get().runtimeStatus.installed) {
-      notifyMissingRuntime();
-      return false;
-    }
     const rawName = filePath.split(/[\\/]/).pop() ?? filePath;
     const entry = findCatalogEntryByFilename(rawName);
     const displayName = entry?.name ?? rawName;
@@ -629,11 +478,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
           error: errText,
         },
       });
-      if (isMissingRuntimeError(errText)) {
-        notifyMissingRuntime();
-      } else {
-        useUiStore.getState().pushToast('error', errText, { dedupeKey: `local-connect-err:${errText}` });
-      }
+      useUiStore.getState().pushToast('error', errText, { dedupeKey: `local-connect-err:${errText}` });
       return false;
     } finally {
       void api.setAssistantFocusGuard({ busy: false });
@@ -642,10 +487,6 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
 
   connectLocalEmbeddingModel: async (filePath) => {
     if (get().isConnectingEmbedding) return false;
-    if (!get().runtimeStatus.installed) {
-      notifyMissingRuntime();
-      return false;
-    }
     set({ isConnectingEmbedding: true });
     try {
       const status = await api.connectEmbeddingModel(filePath);
@@ -657,11 +498,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     } catch (err) {
       set({ isConnectingEmbedding: false });
       const errText = String(err);
-      if (isMissingRuntimeError(errText)) {
-        notifyMissingRuntime();
-      } else {
-        useUiStore.getState().pushToast('error', errText, { dedupeKey: `local-embed-err:${errText}` });
-      }
+      useUiStore.getState().pushToast('error', errText, { dedupeKey: `local-embed-err:${errText}` });
       return false;
     }
   },
@@ -688,12 +525,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
       useUiStore.getState().pushToast('success', msg);
     } catch (err) {
       set({ isConnectingModel: false });
-      const errText = String(err);
-      if (isMissingRuntimeError(errText)) {
-        notifyMissingRuntime();
-      } else {
-        useUiStore.getState().pushToast('error', errText);
-      }
+      useUiStore.getState().pushToast('error', String(err));
     }
   },
 
@@ -902,22 +734,9 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
         if (existing) modelPath = existing.path;
       }
 
-      // Step 2: Ensure built-in runtime is ready (instant with in-process llama.cpp).
-      let runtime = await api.getLocalRuntimeStatus().catch(() => get().runtimeStatus);
+      // Step 2: Refresh built-in runtime status before loading the model.
+      const runtime = await api.getLocalRuntimeStatus().catch(() => get().runtimeStatus);
       set({ runtimeStatus: runtime });
-      if (!runtime.installed) {
-        set((s) => ({
-          isInstallingRuntime: true,
-          localSetup: {
-            ...s.localSetup,
-            stage: 'installingRuntime',
-            percent: 0,
-            message: 'Preparing built-in llama.cpp runtime…',
-          },
-        }));
-        runtime = await api.installLocalRuntime();
-        set({ runtimeStatus: runtime, isInstallingRuntime: false });
-      }
 
       // Step 3: Automatically load/connect the downloaded model and switch to Local AI.
       set((s) => ({
@@ -998,7 +817,6 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
           const percent = total > 0 ? Math.min(99.9, (savedBytes / total) * 100) : 0;
           return {
             partialDownloads: partials,
-            isInstallingRuntime: false,
             isConnectingModel: false,
             isConnectingEmbedding: false,
             localSetup: {
@@ -1028,7 +846,6 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
         const percent = total > 0 ? Math.min(99.9, (savedBytes / total) * 100) : s.localSetup.percent;
         return {
           partialDownloads: partials,
-          isInstallingRuntime: false,
           isConnectingModel: false,
           isConnectingEmbedding: false,
           localSetup: {
@@ -1075,8 +892,6 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
       });
       if (res.ok) {
         useUiStore.getState().pushToast('success', res.message, { dedupeKey: 'local-test-ok' });
-      } else if (isMissingRuntimeError(res.message)) {
-        notifyMissingRuntime();
       } else {
         useUiStore.getState().pushToast('error', res.message, { dedupeKey: `local-test-err:${res.message}` });
       }
@@ -1085,11 +900,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
       const msg = String(err);
       const res: LocalModelTestResult = { ok: false, message: msg };
       set({ isTestingLocalModel: false, localTestResult: res });
-      if (isMissingRuntimeError(msg)) {
-        notifyMissingRuntime();
-      } else {
-        useUiStore.getState().pushToast('error', msg, { dedupeKey: `local-test-err:${msg}` });
-      }
+      useUiStore.getState().pushToast('error', msg, { dedupeKey: `local-test-err:${msg}` });
       return res;
     }
   },
@@ -1166,22 +977,6 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
       };
     });
   },
-
-  updateRuntimeProgress: (runtimeProgress) =>
-    set((s) => ({
-      runtimeProgress,
-      localSetup:
-        s.localSetup.stage === 'installingRuntime'
-          ? {
-              ...s.localSetup,
-              percent: runtimeProgress.percent,
-              message:
-                runtimeProgress.stage === 'extracting'
-                  ? 'Extracting built-in llama-server runtime…'
-                  : `Installing llama-server runtime… ${runtimeProgress.percent.toFixed(0)}%`,
-            }
-          : s.localSetup,
-    })),
 
   saveRagConfig: async (config) => {
     try {
