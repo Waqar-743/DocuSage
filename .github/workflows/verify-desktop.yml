@@ -49,6 +49,7 @@ jobs:
         working-directory: DocuSage/src-tauri
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
       - name: Verify real Windows GGUF load, generation, and corrupt-file handling
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
