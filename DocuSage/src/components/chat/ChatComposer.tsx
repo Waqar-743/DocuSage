@@ -1,6 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { ClipboardPaste, FileText, Paperclip, Send, X } from 'lucide-react';
+import { ArrowUp, ClipboardPaste, FileText, Loader2, Paperclip, X } from 'lucide-react';
 import * as api from '../../lib/api';
 import { THEMES } from '../../lib/themes';
 import { useChatStore } from '../../stores/useChatStore';
@@ -83,96 +83,117 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
     }
   };
 
+  // Grow with content up to a comfortable maximum, then scroll.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, compact ? 120 : 220)}px`;
+  }, [draft, compact]);
+
+  const canSend = draft.trim().length > 0;
+
   return (
-    <div className={`border-t ${theme.border} ${compact ? 'p-2.5' : 'px-5 py-3.5'}`}>
-      {/* Attached documents bar (Smart Context auto-activates whenever >=1 doc is attached) */}
-      {activeChat.attachedDocPaths.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 mb-2">
-          {activeChat.attachedDocPaths.map((docPath) => {
-            const name = docPath.split(/[\\/]/).pop() ?? docPath;
-            return (
-              <span
-                key={docPath}
-                className={`inline-flex items-center gap-1.5 max-w-[200px] pl-2 pr-1 py-0.5 rounded-full text-[11px] border ${theme.accentSoft}`}
-                title={docPath}
-              >
-                <FileText className="w-3 h-3 shrink-0" />
-                <span className="truncate">{name}</span>
-                <button
-                  type="button"
-                  onClick={() => detachDocFromChat(activeChat.id, docPath)}
-                  aria-label={`Detach ${name}`}
-                  className={`p-0.5 rounded-full ${theme.hoverBg}`}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            );
-          })}
-        </div>
-      )}
+    <div className={compact ? 'px-2.5 pb-2.5 pt-1' : 'px-4 sm:px-6 pb-4 pt-2'}>
+      <div className={compact ? '' : 'mx-auto w-full max-w-3xl'}>
+        <div
+          className={`rounded-2xl border shadow-sm transition-shadow focus-within:shadow-md ${theme.border} ${theme.inputBg} ${
+            compact ? 'p-1.5' : 'p-2'
+          }`}
+        >
+          {/* Attached documents (Smart Context turns on whenever one is attached) */}
+          {activeChat.attachedDocPaths.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1 pt-0.5 pb-1.5">
+              {activeChat.attachedDocPaths.map((docPath) => {
+                const name = docPath.split(/[\\/]/).pop() ?? docPath;
+                return (
+                  <span
+                    key={docPath}
+                    className={`inline-flex items-center gap-1.5 max-w-[220px] pl-2 pr-1 py-1 rounded-lg text-[11.5px] border ${theme.accentSoft}`}
+                    title={docPath}
+                  >
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate font-medium">{name}</span>
+                    <button
+                      type="button"
+                      onClick={() => detachDocFromChat(activeChat.id, docPath)}
+                      aria-label={`Detach ${name}`}
+                      className={`p-0.5 rounded ${theme.hoverBg}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
 
-      <div className={`rounded-2xl border ${theme.border} ${theme.inputBg} p-2 flex flex-col gap-1.5`}>
-        <textarea
-          ref={inputRef}
-          aria-label="Message"
-          rows={compact ? 2 : 2}
-          value={draft}
-          onChange={(e) => setDraft(activeChat.id, e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              handleSend();
+          <textarea
+            ref={inputRef}
+            aria-label="Message"
+            rows={1}
+            value={draft}
+            onChange={(e) => setDraft(activeChat.id, e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            placeholder={
+              activeChat.attachedDocPaths.length > 0 ? 'Ask about your attached documents…' : 'Message DocuSage…'
             }
-          }}
-          placeholder={
-            activeChat.attachedDocPaths.length > 0
-              ? 'Ask about your attached document(s)…'
-              : 'Ask DocuSage… (Ctrl+K commands · Ctrl+Shift+V quote clipboard)'
-          }
-          className="composer-input w-full resize-none bg-transparent border-0 outline-none focus:outline-none focus:ring-0 text-[13.5px] leading-relaxed px-1.5 py-0.5 max-h-40"
-        />
+            className={`composer-input block w-full resize-none bg-transparent border-0 outline-none focus:outline-none focus:ring-0 leading-relaxed px-2 ${
+              compact ? 'text-[13.5px] py-1 min-h-[30px]' : 'text-[14.5px] py-1.5 min-h-[44px]'
+            }`}
+          />
 
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleAttachFile}
-              disabled={ingestingCount > 0}
-              aria-label="Attach document"
-              title="Attach & index document (PDF, MD, TXT, code, config…)"
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors ${theme.hoverBg} ${theme.textMuted}`}
-            >
-              <Paperclip className="w-3.5 h-3.5" />
-              {!compact && <span>{ingestingCount > 0 ? 'Indexing…' : 'Attach'}</span>}
-            </button>
-            <button
-              type="button"
-              onClick={handleClipboardQuote}
-              aria-label="Quote clipboard"
-              title="Quote clipboard (Ctrl+Shift+V)"
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors ${theme.hoverBg} ${theme.textMuted}`}
-            >
-              <ClipboardPaste className="w-3.5 h-3.5" />
-              {!compact && <span>Quote</span>}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {isStreaming ? (
-              <StopButton onStop={() => void stopActiveChatStream()} />
-            ) : (
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-0.5">
               <button
                 type="button"
-                onClick={handleSend}
-                disabled={!draft.trim()}
-                aria-label="Send message"
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-40 ${theme.accent}`}
+                onClick={handleAttachFile}
+                disabled={ingestingCount > 0}
+                aria-label="Attach document"
+                title="Attach & index a document (PDF, MD, TXT, code, config…)"
+                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-60 ${theme.hoverBg} ${theme.textMuted}`}
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>Send</span>
+                {ingestingCount > 0 ? <Loader2 className="w-4 h-4 animate-spin" /> : <Paperclip className="w-4 h-4" />}
+                {!compact && <span>{ingestingCount > 0 ? 'Indexing…' : 'Attach'}</span>}
               </button>
-            )}
+              <button
+                type="button"
+                onClick={handleClipboardQuote}
+                aria-label="Quote clipboard"
+                title="Quote clipboard (Ctrl+Shift+V)"
+                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium transition-colors ${theme.hoverBg} ${theme.textMuted}`}
+              >
+                <ClipboardPaste className="w-4 h-4" />
+                {!compact && <span>Quote</span>}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              {!compact && (
+                <span className={`hidden md:inline text-[11px] ${theme.textMuted} opacity-80`}>
+                  <span className="ds-kbd">Enter</span> send · <span className="ds-kbd">Shift Enter</span> new line
+                </span>
+              )}
+              {isStreaming ? (
+                <StopButton onStop={() => void stopActiveChatStream()} />
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSend}
+                  disabled={!canSend}
+                  aria-label="Send message"
+                  title="Send (Enter)"
+                  className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all disabled:opacity-35 disabled:cursor-not-allowed ${theme.accent}`}
+                >
+                  <ArrowUp className="w-4 h-4" strokeWidth={2.5} />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>
