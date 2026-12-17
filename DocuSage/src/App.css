@@ -1,5 +1,14 @@
 @import "tailwindcss";
 
+/* Fonts are bundled with the app (no network needed, works fully offline). */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@theme {
+  --font-sans: "Inter Variable", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+
 /* Reset body/html for full-viewport app. */
 html,
 body,
@@ -9,15 +18,29 @@ body,
   padding: 0;
 }
 
+[data-desktop-app] {
+  font-family: var(--font-sans);
+  font-feature-settings: "cv11", "ss01", "ss03";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
 button,
 input,
 select,
 textarea {
   letter-spacing: 0;
+  font: inherit;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
 }
 
 button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+a:focus-visible {
   outline: 2px solid color-mix(in srgb, currentColor 45%, transparent);
   outline-offset: 2px;
 }
@@ -38,6 +61,32 @@ textarea {
   min-width: 0;
 }
 
+/* Slim, unobtrusive scrollbars that follow the active theme. */
+[data-desktop-app] * {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, currentColor 22%, transparent) transparent;
+}
+
+[data-desktop-app] ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+[data-desktop-app] ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+
+[data-desktop-app] ::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, currentColor 32%, transparent);
+}
+
+[data-desktop-app] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 /* Native WebKit select painting can ignore dark backgrounds. Render the
    control consistently while keeping the platform's option list readable. */
 select {
@@ -55,14 +104,28 @@ select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23cbd5e1' stroke-width='2.2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
-@media (max-width: 620px) {
-  .max-w-\[80\%\] {
-    max-width: 92%;
-  }
+/* Keyboard hint chips (Ctrl N, Ctrl K …). */
+.ds-kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  opacity: 0.85;
+}
 
-  header {
-    min-height: 56px;
-  }
+/* Section labels in sidebars and settings. */
+.ds-eyebrow {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.6;
 }
 
 @keyframes ds-dot-bounce {
@@ -86,6 +149,31 @@ select {
 
 .ds-loading-dot:nth-child(3) {
   animation-delay: 0.32s;
+}
+
+@keyframes ds-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ds-pop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes ds-slide-in-left {
+  from { transform: translateX(-12px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+
+.ds-fade-in { animation: ds-fade-in 140ms ease-out both; }
+.ds-pop-in { animation: ds-pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.ds-slide-in-left { animation: ds-slide-in-left 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
+/* Messages render in a stable layer so long chats scroll smoothly. */
+.ds-message {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 @media (prefers-reduced-motion: reduce) {
