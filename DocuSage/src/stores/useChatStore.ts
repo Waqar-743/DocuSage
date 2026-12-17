@@ -90,7 +90,18 @@ type ChatState = {
   resetFromStorage: () => void;
 };
 
+let draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelScheduledPersist() {
+  if (draftPersistTimer) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = null;
+  }
+}
+
 function syncPersist(state: Pick<ChatState, 'chats' | 'folders' | 'activeChatId' | 'drafts'>) {
+  // A full write supersedes any pending draft write.
+  cancelScheduledPersist();
   const cur = loadOrMigrateState();
   persistV2State({
     ...cur,
@@ -100,6 +111,32 @@ function syncPersist(state: Pick<ChatState, 'chats' | 'folders' | 'activeChatId'
     drafts: state.drafts,
   });
 }
+
+/**
+ * Typing in the composer used to re-serialize the entire chat history to
+ * localStorage on every keystroke. Drafts are now saved shortly after the
+ * user pauses (and flushed when the window is hidden/closed).
+ */
+function schedulePersist(read: () => ChatState) {
+  cancelScheduledPersist();
+  draftPersistTimer = setTimeout(() => {
+    draftPersistTimer = null;
+    syncPersist(read());
+  }, 400);
+}
+
+/**
+ * Streaming tokens arrive one IPC event at a time (often 30–100/s). Applying
+ * each as its own state update re-rendered the chat for every token; we now
+ * coalesce them and apply at most once per animation frame.
+ */
+const pendingTokens = new Map<string, { text: string; done: boolean }>();
+let tokenFlushHandle: number | null = null;
+
+const scheduleFrame: (cb: () => void) => number =
+  typeof requestAnimationFrame === 'function'
+    ? (cb) => requestAnimationFrame(cb)
+    : (cb) => setTimeout(cb, 16) as unknown as number;
 
 const boot = loadOrMigrateState();
 
@@ -115,6 +152,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   compareResults: [],
 
   resetFromStorage: () => {
+    cancelScheduledPersist();
+    pendingTokens.clear();
     const fresh = loadOrMigrateState();
     set({
       chats: fresh.chats,
@@ -306,7 +345,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setDraft: (chatId, value) => {
     set((s) => ({ drafts: { ...s.drafts, [chatId]: value } }));
-    syncPersist(get());
+    schedulePersist(get);
   },
 
   appendQuoteToActiveDraft: (quotedText) => {
@@ -530,43 +569,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   handleStreamToken: (requestId, token, done) => {
-    const meta = get().activeStreams[requestId];
-    if (!meta) return;
+    if (!get().activeStreams[requestId]) return;
+    const prev = pendingTokens.get(requestId);
+    pendingTokens.set(requestId, { text: (prev?.text ?? '') + token, done: done || Boolean(prev?.done) });
 
-    if (meta.kind === 'compare') {
-      set((s) => ({
-        compareResults: s.compareResults.map((col) =>
-          col.requestId === requestId
-            ? { ...col, text: col.text + token, isStreaming: !done }
-            : col,
-        ),
-      }));
-      return;
+    const flush = () => {
+      tokenFlushHandle = null;
+      const batch = Array.from(pendingTokens.entries());
+      pendingTokens.clear();
+      for (const [reqId, chunk] of batch) applyStreamChunk(reqId, chunk.text, chunk.done);
+    };
+
+    if (done) {
+      flush();
+    } else if (tokenFlushHandle === null) {
+      tokenFlushHandle = scheduleFrame(flush);
     }
-
-    set((s) => ({
-      chats: s.chats.map((c) =>
-        c.id === meta.chatId
-          ? {
-              ...c,
-              branches: c.branches.map((b) =>
-                b.id === meta.branchId
-                  ? {
-                      ...b,
-                      messages: b.messages.map((m) =>
-                        m.id === meta.messageId
-                          ? { ...m, text: m.text + token, isStreaming: !done }
-                          : m,
-                      ),
-                    }
-                  : b,
-              ),
-            }
-          : c,
-      ),
-    }));
   },
-
   handleStreamContext: (telemetry) => {
     useDocumentStore.getState().recordTelemetry(telemetry);
     const meta = get().activeStreams[telemetry.requestId];
@@ -736,3 +755,54 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return lines.join('\n');
   },
 }));
+
+function applyStreamChunk(requestId: string, token: string, done: boolean) {
+  const { getState: get, setState: set } = useChatStore;
+  const meta = get().activeStreams[requestId];
+  if (!meta) return;
+
+  if (meta.kind === 'compare') {
+    set((s) => ({
+      compareResults: s.compareResults.map((col) =>
+        col.requestId === requestId
+          ? { ...col, text: col.text + token, isStreaming: !done }
+          : col,
+      ),
+    }));
+    return;
+  }
+
+  set((s) => ({
+    chats: s.chats.map((c) =>
+      c.id === meta.chatId
+        ? {
+            ...c,
+            branches: c.branches.map((b) =>
+              b.id === meta.branchId
+                ? {
+                    ...b,
+                    messages: b.messages.map((m) =>
+                      m.id === meta.messageId
+                        ? { ...m, text: m.text + token, isStreaming: !done }
+                        : m,
+                    ),
+                  }
+                : b,
+            ),
+          }
+        : c,
+    ),
+  }));
+}
+
+// Never lose a draft that was typed just before the window closed or hid.
+if (typeof window !== 'undefined') {
+  const flushDraft = () => {
+    if (draftPersistTimer) syncPersist(useChatStore.getState());
+  };
+  window.addEventListener('pagehide', flushDraft);
+  window.addEventListener('beforeunload', flushDraft);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDraft();
+  });
+}
