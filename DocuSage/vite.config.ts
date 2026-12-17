@@ -1,4 +1,5 @@
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -46,6 +47,10 @@ function desktopEntryPlugin(): Plugin {
   };
 }
 
+const appVersion: string = JSON.parse(
+  readFileSync(path.resolve(__dirname, "package.json"), "utf8"),
+).version;
+
 // https://vite.dev/config/
 export default defineConfig(({ command, mode }) => {
   const isDesktopBuild = mode === "desktop";
@@ -56,6 +61,9 @@ export default defineConfig(({ command, mode }) => {
       react(),
       tailwindcss(),
     ],
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
     base: isDesktopBuild ? (command === "build" ? "./" : "/") : base,
     // Exclude public/media/* (~500 KB of marketing screenshots) from desktop bundle
     publicDir: isDesktopBuild ? false : "public",

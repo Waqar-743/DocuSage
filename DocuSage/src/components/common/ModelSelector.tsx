@@ -114,7 +114,7 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
         aria-label="Select AI model"
         aria-expanded={open}
         aria-haspopup="listbox"
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors max-w-[260px] ${theme.surfaceBg} ${theme.border} ${theme.text} ${theme.hoverBg}`}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${compact ? 'max-w-[150px]' : 'max-w-[260px]'} ${theme.surfaceBg} ${theme.border} ${theme.text} ${theme.hoverBg}`}
       >
         {isLocal && isLocalBusy ? (
           <LoadingDots className={`shrink-0 ${theme.accentText}`} label="Loading model" />

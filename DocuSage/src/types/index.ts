@@ -1,7 +1,7 @@
 export type AppearanceTheme = 'dark' | 'light' | 'cream' | 'navy' | 'glass' | 'paper' | 'rose' | 'ocean';
 export type AssistantWindowMode = 'spotlight' | 'dashboard';
 export type SidebarTab = 'chats' | 'docs';
-export type SettingsTab = 'providers' | 'localRuntime' | 'ragContext' | 'appearance' | 'shortcuts' | 'backup';
+export type SettingsTab = 'providers' | 'localRuntime' | 'ragContext' | 'appearance' | 'shortcuts' | 'backup' | 'about';
 
 export type ProviderVerificationStatus =
   | 'notConfigured'

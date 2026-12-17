@@ -51,45 +51,45 @@ export const SpotlightView: React.FC<{
       {/* Compact Draggable Spotlight Header */}
       <header
         onMouseDown={api.handleWindowDragMouseDown}
-        className={`flex items-center justify-between gap-2 px-3 py-2 border-b select-none ${theme.sidebarBg} ${theme.border}`}
+        className={`h-12 shrink-0 flex items-center justify-between gap-2 px-2.5 border-b select-none ${theme.border}`}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <img
             src={docusageLogo}
             alt="DocuSage logo"
-            className="w-5 h-5 rounded-md object-contain shrink-0"
+            className="w-6 h-6 rounded-md object-contain shrink-0 ml-0.5"
           />
           <ModelSelector compact />
           <ContextBadge telemetry={latestTelemetry} compact />
         </div>
 
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div className="flex items-center shrink-0">
           <button
             type="button"
             onClick={() => createChat()}
             aria-label="New Chat"
             title="New Chat (Ctrl+N)"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-[15px] h-[15px]" />
           </button>
           <button
             type="button"
             onClick={() => deleteChat(activeChat.id)}
             aria-label="Delete conversation"
             title="Delete current conversation"
-            className={`p-1.5 rounded-lg hover:text-rose-400 ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors hover:text-rose-400 ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <Trash2 className="w-[15px] h-[15px]" />
           </button>
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
             aria-label="Command Palette"
             title="Command Palette (Ctrl+K)"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <Command className="w-3.5 h-3.5" />
+            <Command className="w-[15px] h-[15px]" />
           </button>
           <button
             type="button"
@@ -97,37 +97,37 @@ export const SpotlightView: React.FC<{
             aria-label={isPinned ? 'Unpin Spotlight' : 'Pin Spotlight'}
             title={isPinned ? 'Pinned (stays open on blur)' : 'Pin Spotlight open'}
             className={`p-1.5 rounded-lg border transition-colors ${
-              isPinned ? theme.accentSoft : `border-transparent ${theme.hoverBg}`
+              isPinned ? theme.accentSoft : `border-transparent ${theme.hoverBg} ${theme.textMuted}`
             }`}
           >
-            {isPinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+            {isPinned ? <Pin className="w-[15px] h-[15px]" /> : <PinOff className="w-[15px] h-[15px]" />}
           </button>
           <button
             type="button"
             onClick={() => void toggleWindowMode()}
             aria-label="Expand to Dashboard"
             title="Expand to Dashboard"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <Maximize2 className="w-3.5 h-3.5" />
+            <Maximize2 className="w-[15px] h-[15px]" />
           </button>
           <button
             type="button"
             onClick={() => openSettings()}
             aria-label="Settings"
             title="Settings"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <Settings className="w-3.5 h-3.5" />
+            <Settings className="w-[15px] h-[15px]" />
           </button>
           <button
             type="button"
             onClick={() => void api.hideAssistantWindow()}
             aria-label="Hide Spotlight"
             title="Hide (Esc)"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-lg transition-colors ${theme.hoverBg} ${theme.textMuted}`}
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-[15px] h-[15px]" />
           </button>
         </div>
       </header>

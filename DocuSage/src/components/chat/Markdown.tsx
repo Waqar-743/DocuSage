@@ -76,7 +76,7 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   const lines = content.split('\n');
 
   return (
-    <div className="my-2.5 rounded-lg overflow-hidden border border-zinc-700/70 bg-[#0d1017] text-zinc-100">
+    <div className="my-3 rounded-xl overflow-hidden border border-white/10 bg-[#0d1017] text-zinc-100 shadow-sm">
       <div className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-zinc-900/90 border-b border-zinc-800">
         <span className="font-mono uppercase tracking-wider text-zinc-400">{lang || 'code'}</span>
         <button
@@ -127,7 +127,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
   }
 
   return (
-    <div className="space-y-2 text-[13.5px] leading-relaxed break-words">
+    <div className="space-y-2.5 text-[14px] leading-[1.7] break-words">
       {blocks.map((block, idx) => {
         switch (block.type) {
           case 'code':
@@ -135,10 +135,10 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
           case 'heading': {
             const cls =
               block.level === 1
-                ? 'text-base font-semibold mt-3'
+                ? 'text-[17px] font-semibold tracking-tight mt-4'
                 : block.level === 2
-                ? 'text-[14.5px] font-semibold mt-2.5'
-                : 'text-[13.5px] font-semibold mt-2';
+                ? 'text-[15.5px] font-semibold tracking-tight mt-3'
+                : 'text-[14px] font-semibold mt-2.5';
             return (
               <div key={idx} className={cls}>
                 {renderInline(block.text, theme)}

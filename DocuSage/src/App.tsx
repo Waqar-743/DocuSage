@@ -1,12 +1,10 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import * as api from './lib/api';
 import { THEMES } from './lib/themes';
-import { CommandPalette } from './components/common/CommandPalette';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { ModelCompare } from './components/common/ModelCompare';
-import { ShortcutsModal } from './components/common/ShortcutsModal';
 import { ToastStack } from './components/common/ToastStack';
+import { UpdateNotifier } from './components/common/UpdateNotifier';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { SpotlightView } from './components/spotlight/SpotlightView';
@@ -20,6 +18,14 @@ import type {
   DownloadProgress,
 } from './types';
 import './App.css';
+
+// Opened on demand: kept out of the startup bundle and prefetched once idle.
+const loadPalette = () => import('./components/common/CommandPalette');
+const loadCompare = () => import('./components/common/ModelCompare');
+const loadShortcuts = () => import('./components/common/ShortcutsModal');
+const CommandPalette = lazy(() => loadPalette().then((m) => ({ default: m.CommandPalette })));
+const ModelCompare = lazy(() => loadCompare().then((m) => ({ default: m.ModelCompare })));
+const ShortcutsModal = lazy(() => loadShortcuts().then((m) => ({ default: m.ShortcutsModal })));
 
 export default function App() {
   const themeKey = useUiStore((s) => s.theme);
@@ -50,7 +56,19 @@ export default function App() {
   const attachDocToChat = useChatStore((s) => s.attachDocToChat);
   const appendQuoteToActiveDraft = useChatStore((s) => s.appendQuoteToActiveDraft);
 
+  const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
+  const shortcutsOpen = useUiStore((s) => s.shortcutsOpen);
+  const compareOpen = useUiStore((s) => s.compareOpen);
+
   const [focusSignal, setFocusSignal] = useState(0);
+
+  // Warm the lazy dialogs after first paint so opening them feels instant.
+  useEffect(() => {
+    const warm = () => void Promise.all([loadPalette(), loadCompare(), loadShortcuts()]).catch(() => {});
+    const w = window as Window & { requestIdleCallback?: (cb: () => void) => number };
+    if (w.requestIdleCallback) w.requestIdleCallback(warm);
+    else setTimeout(warm, 1500);
+  }, []);
 
   // Sync active theme attribute & OS color-scheme for scrollbars/native controls
   useEffect(() => {
@@ -253,10 +271,13 @@ export default function App() {
           <DashboardView focusSignal={focusSignal} onFocusComposer={triggerFocusComposer} />
         )}
 
-        <CommandPalette />
-        <ModelCompare />
-        <ShortcutsModal />
+        <Suspense fallback={null}>
+          {commandPaletteOpen && <CommandPalette />}
+          {compareOpen && <ModelCompare />}
+          {shortcutsOpen && <ShortcutsModal />}
+        </Suspense>
         <SettingsModal />
+        <UpdateNotifier />
         <ToastStack />
       </div>
     </ErrorBoundary>
