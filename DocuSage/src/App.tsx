@@ -4,6 +4,7 @@ import * as api from './lib/api';
 import { THEMES } from './lib/themes';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ToastStack } from './components/common/ToastStack';
+import { UpdateNotifier } from './components/common/UpdateNotifier';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { SpotlightView } from './components/spotlight/SpotlightView';
@@ -276,6 +277,7 @@ export default function App() {
           {shortcutsOpen && <ShortcutsModal />}
         </Suspense>
         <SettingsModal />
+        <UpdateNotifier />
         <ToastStack />
       </div>
     </ErrorBoundary>
