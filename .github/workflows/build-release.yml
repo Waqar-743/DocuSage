@@ -65,7 +65,15 @@ jobs:
           npm test
       - name: Build production Windows installers
         working-directory: DocuSage
-        run: npm run tauri build -- --ci
+        env:
+          # Signs the in-app update packages (*.sig). Generate once with
+          # `npx tauri signer generate`, keep the .pub in tauri.conf.json.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'TAURI_SIGNING_PRIVATE_KEY secret is missing: in-app updates cannot be signed' }
+          npm run tauri build -- --ci
       - name: Run Rust regression tests
         working-directory: DocuSage/src-tauri
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
@@ -140,6 +148,28 @@ jobs:
           $checksums = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
           $lines = $assets | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
           Set-Content -Path $checksums -Value $lines -Encoding utf8NoBOM
+
+          # In-app updater manifest: installed apps read
+          # releases/latest/download/latest.json and verify each .sig.
+          $nsis = $assets | Where-Object { $_.Name -like '*-setup.exe' } | Select-Object -First 1
+          $msi = $assets | Where-Object { $_.Name -like '*.msi' } | Select-Object -First 1
+          foreach ($a in @($nsis, $msi)) { if (-not (Test-Path "$($a.FullName).sig")) { throw "Missing updater signature for $($a.Name)" } }
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"
+          $nsisEntry = @{ signature = (Get-Content "$($nsis.FullName).sig" -Raw).Trim(); url = "$base/$([uri]::EscapeDataString($nsis.Name))" }
+          $msiEntry = @{ signature = (Get-Content "$($msi.FullName).sig" -Raw).Trim(); url = "$base/$([uri]::EscapeDataString($msi.Name))" }
+          $manifest = [ordered]@{
+            version = $env:RELEASE_TAG.TrimStart('v')
+            notes = (Get-Content "DocuSage/docs/releases/$env:RELEASE_TAG.md" -Raw)
+            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = [ordered]@{
+              'windows-x86_64' = $nsisEntry
+              'windows-x86_64-nsis' = $nsisEntry
+              'windows-x86_64-msi' = $msiEntry
+            }
+          }
+          $latestJson = Join-Path $env:RUNNER_TEMP 'latest.json'
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $latestJson -Encoding utf8NoBOM
+          $assets += @(Get-Item "$($nsis.FullName).sig", "$($msi.FullName).sig", $latestJson)
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @($assets.FullName) $checksums --clobber --repo $env:GITHUB_REPOSITORY
