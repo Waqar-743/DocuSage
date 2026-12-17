@@ -14,6 +14,8 @@
     "opener:default",
     "dialog:default",
     "clipboard-manager:default",
-    "autostart:default"
+    "autostart:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }
