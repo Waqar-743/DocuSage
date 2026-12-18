@@ -30,9 +30,12 @@ Users can also check manually in **Settings → About & Updates**.
 ## Releasing
 
 Bump the version in `package.json`, `src-tauri/Cargo.toml` and
-`src-tauri/tauri.conf.json`, add `docs/releases/vX.Y.Z.md`, then push tag
-`vX.Y.Z`. Installed apps on the release that first shipped the updater
-(and later) will see the update card automatically.
+`src-tauri/tauri.conf.json`, add `docs/releases/vX.Y.Z.md`, and merge to
+`main`. The **Auto Release on Version Bump** workflow then creates the
+`vX.Y.Z` tag and publishes the release with its installers; no manual tag push
+is needed. Pushing a tag yourself still works too. If the signing secret is
+missing, the installers are still published, but in-app updates for that
+release fall back to the Download update link.
 
 ## Previewing the UI
 

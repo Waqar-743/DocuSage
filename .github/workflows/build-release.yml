@@ -72,8 +72,16 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         shell: pwsh
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'TAURI_SIGNING_PRIVATE_KEY secret is missing: in-app updates cannot be signed' }
-          npm run tauri build -- --ci
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            npm run tauri build -- --ci
+          } else {
+            # Still ship the installers; only the signed in-app update files are skipped.
+            Write-Output '::warning title=Updater signing skipped::TAURI_SIGNING_PRIVATE_KEY secret is not set. Installers are published, but latest.json and .sig files are not, so installed apps fall back to the "Download update" link.'
+            $noUpdater = Join-Path $env:RUNNER_TEMP 'no-updater-artifacts.json'
+            Set-Content -Path $noUpdater -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8NoBOM
+            npm run tauri build -- --ci --config $noUpdater
+          }
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
       - name: Run Rust regression tests
         working-directory: DocuSage/src-tauri
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
@@ -153,7 +161,10 @@ jobs:
           # releases/latest/download/latest.json and verify each .sig.
           $nsis = $assets | Where-Object { $_.Name -like '*-setup.exe' } | Select-Object -First 1
           $msi = $assets | Where-Object { $_.Name -like '*.msi' } | Select-Object -First 1
-          foreach ($a in @($nsis, $msi)) { if (-not (Test-Path "$($a.FullName).sig")) { throw "Missing updater signature for $($a.Name)" } }
+          $signed = (Test-Path "$($nsis.FullName).sig") -and (Test-Path "$($msi.FullName).sig")
+          if (-not $signed) {
+            Write-Output '::warning title=No updater manifest::Installers are unsigned for in-app updates (signing secret missing), so latest.json is not published for this release.'
+          } else {
           $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"
           $nsisEntry = @{ signature = (Get-Content "$($nsis.FullName).sig" -Raw).Trim(); url = "$base/$([uri]::EscapeDataString($nsis.Name))" }
           $msiEntry = @{ signature = (Get-Content "$($msi.FullName).sig" -Raw).Trim(); url = "$base/$([uri]::EscapeDataString($msi.Name))" }
@@ -170,6 +181,7 @@ jobs:
           $latestJson = Join-Path $env:RUNNER_TEMP 'latest.json'
           $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $latestJson -Encoding utf8NoBOM
           $assets += @(Get-Item "$($nsis.FullName).sig", "$($msi.FullName).sig", $latestJson)
+          }
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @($assets.FullName) $checksums --clobber --repo $env:GITHUB_REPOSITORY
