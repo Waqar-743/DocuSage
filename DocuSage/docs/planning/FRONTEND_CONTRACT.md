@@ -1,0 +1,21 @@
+# Desktop v3 interface
+
+All new entries below are **proposed** until marked implemented. Keep existing exports. Types live in src/types/index.ts, async calls in src/lib/api.ts. Store methods are on useDocumentStore (documents) or useChatStore (chat). Show pending state until resolution, handle rejected promises, preserve drafts, and never fall back to general chat on a source error. Browser calls simulate data only.
+
+## Privacy and deletion (proposed)
+
+- NetworkMode = 'localContent' | 'strictOffline'. API getNetworkMode(), setNetworkMode(mode). Documents networkMode, setNetworkMode(mode). Disable updater, external links, downloads, discovery, loopback and remote profiles in strict mode. Only bundled local inference runs. Show “Keyword search ready”, explain old embedding profiles disabled. No embedding selector. Update checks via api.checkForUpdates() only, manual downloads. Listen to tray update event. Show model deletion errors for external files.
+- Keep chat.sendMessage and runCompare. Render chat.pendingPlans: ChatPlan[] globally including Spotlight. ChatPlan = {planId:string, requestId:string, destination:string, model:string, prompt:string, history:ChatHistoryMessage[], systemPrompt:string, expiresAt:number (epoch ms), telemetry:ContextTelemetry}. Display ALL strings verbatim including systemPrompt and old history. Confirm full text explicitly if mode full. For each plan call chat.confirmPlan(planId), chat.cancelPlan(planId), or chat.excludeHistory(planId) (new preview). API prepareChat(req), confirmChat(planId), stopChat(requestId). Disable expired approvals. Stop while waiting or streaming. Existing chat-context and token events. Show errors NoEvidence, SourceUnavailable, BudgetExceeded, IndexError and retry or refresh. Never present failed/stopped answers as complete.
+- documents.removeDocument(path) owns cross-chat detach after success. Do not separately detach. Confirm library removal vs single-chat detach. Original stays on disk. Imported paths require new pick. Backups are plaintext.
+
+## Search and reader (proposed)
+
+- IndexedDocument adds optional revisionId:string, partialPages:number[]. Evidence = {id:string,documentId:string,revisionId:string,blockId:string,documentName:string,page?:number,lineRange?:[number,number],startByte:number,endByte:number,text:string,method:'keyword'|'ocr'}. Display text as received. Never slice UTF-8 by JS offsets.
+- API searchPassages(scope:string[] document IDs, query:string, limit:number, requestId:string): Promise<Evidence[]>, readEvidence(id:string): Promise<Evidence>. Documents searchPassages(scope,query), cancelSearch(), results:Evidence[], searching:boolean, searchError:string|null, openEvidence(id), selectedEvidence:Evidence|null. Empty results mean no evidence. Show unavailable after removal or change. Search requires explicit nonempty selection. Attach result documents via existing chat actions before asking. Keyboard search and reader in both views.
+- Documents sourceSets:SourceSet[] ({id:string,name:string,documentIds:string[]}), saveSourceSet(name,documentIds), deleteSourceSet(id). Use ingestFile(path) for refresh and retry, ingestingPaths for busy. Show partialPages and offer reimport of externally OCRed copy. Recovery and detailed job controls pending.
+
+## Grounding and comparisons (proposed)
+
+- ContextCitation adds optional alias:string (E1), evidence:Evidence, cited:boolean. Only link exact supplied and cited aliases. Separate supplied excerpts, legacy snippets and provisional text. No verification badge. ChatMessageItem adds optional interrupted:boolean. Score display only in Advanced. Mark first editable paint in App.
+- Documents compareDocuments(leftId,rightId,question), comparison:DocumentComparison|null, comparing:boolean, comparisonError:string|null. API compareDocuments(leftId,rightId,question). DocumentComparison = {question:string,left:Evidence[],right:Evidence[]}. Render independent columns with reader links. Empty side means “not found in searched passages”. Chat saveComparison(comparison), ChatMessageItem.comparison?, API comparisonMarkdown(comparison,includeQuotes=false). No generated verdict until graded. Keep model compare separate.
+- Semantic and OCR packs unavailable until gates pass. No download or activation controls. No dependency changes planned.
