@@ -178,7 +178,7 @@ pub fn run() {
                 *app.state::<AppState>()
                     .rag_config
                     .write()
-                    .map_err(|e| e.to_string())? = config;
+                    .map_err(|e| e.to_string())? = config.lexical();
             }
             assistant::setup(app)
         })

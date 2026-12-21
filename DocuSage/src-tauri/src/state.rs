@@ -50,6 +50,11 @@ impl Default for RagConfig {
 }
 
 impl RagConfig {
+    pub fn lexical(mut self) -> Self {
+        self.embedding = EmbeddingConfig::default();
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(100..=4000).contains(&self.chunk_size) {
             return Err("Chunk size must be between 100 and 4000.".into());

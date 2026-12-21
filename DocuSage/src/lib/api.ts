@@ -49,7 +49,7 @@ export const RAG_CONFIG_DEFAULTS: RagConfig = {
   tokenBudget: 4000,
   forceRagAlways: false,
   embedding: {
-    backend: 'auto',
+    backend: 'none',
     model: '',
     baseUrl: null,
     providerId: null,

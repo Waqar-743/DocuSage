@@ -15,7 +15,6 @@ use crate::services::document_pipeline::{
     canonical_source, chunk_text_tokens, estimate_tokens, read_document_text_cached,
     ALLOWED_EXTENSIONS,
 };
-use crate::services::embedding::embed_texts;
 use crate::services::local_runtime::{
     read_persisted_local_state, write_persisted_local_state, LocalRuntimeStatus,
 };
@@ -133,28 +132,6 @@ pub async fn chat_send(
 
     let store = vector_store_for(&app)?;
 
-    // Attempt query embedding only when documents are attached and we may run vector search.
-    let (query_vec, embed_model) = if !req.attached_paths.is_empty() {
-        let local_embed = state.local_runtime.embedding_base_url().await;
-        let query_list = vec![req.prompt.clone()];
-        if let Some(res) = embed_texts(
-            &state.http,
-            &rag_cfg.embedding,
-            &query_list,
-            local_embed,
-            Some(&provider),
-            Some(&api_key),
-        )
-        .await
-        {
-            (res.vectors.into_iter().next(), Some(res.model_id))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
     let prepared = prepare_context(
         &req.request_id,
         &req.prompt,
@@ -162,8 +139,8 @@ pub async fn chat_send(
         &rag_cfg,
         &state.doc_cache,
         &store,
-        query_vec.as_deref(),
-        embed_model.as_deref(),
+        None,
+        None,
     )
     .await;
 
@@ -331,7 +308,7 @@ pub fn get_allowed_extensions() -> Vec<String> {
 }
 
 /// Multi-format document ingestion: validate -> cached spawn_blocking extract ->
-/// sentence/token-aware chunk -> optional pluggable embeddings -> SQLite FTS5 + Vector upsert.
+/// sentence/token-aware chunk -> local SQLite FTS5 upsert.
 #[tauri::command]
 pub async fn ingest_document(
     app: tauri::AppHandle,
@@ -372,44 +349,16 @@ pub async fn ingest_document(
         return Err("Chunking produced zero chunks.".into());
     }
 
-    // Try pluggable embeddings (local llama-server / Ollama / Gemini / OpenAI).
-    // If unavailable or offline, seamlessly store FTS5-only chunks with zero error!
-    let active_provider = resolve_provider(&app, None).ok();
-    let active_key = active_provider
-        .as_ref()
-        .and_then(|p| api_key_for(p).ok());
-    let local_embed = state.local_runtime.embedding_base_url().await;
-
-    let embed_result = embed_texts(
-        &state.http,
-        &rag_cfg.embedding,
-        &raw_chunks,
-        local_embed,
-        active_provider.as_ref(),
-        active_key.as_deref(),
-    )
-    .await;
-
-    let (embedding_model, vectors): (Option<String>, Option<Vec<Vec<f32>>>) = match embed_result {
-        Some(res) => (Some(res.model_id), Some(res.vectors)),
-        None => (None, None),
-    };
-    let has_embeddings = vectors.is_some();
-
     let chunk_inputs: Vec<ChunkInput> = raw_chunks
         .into_iter()
         .enumerate()
         .map(|(idx, content)| {
             let token_count = estimate_tokens(&content).max(1);
-            let embedding = vectors
-                .as_ref()
-                .and_then(|v| v.get(idx))
-                .cloned();
             ChunkInput {
                 content,
                 chunk_index: idx,
                 token_count,
-                embedding,
+                embedding: None,
             }
         })
         .collect();
@@ -418,13 +367,12 @@ pub async fn ingest_document(
     let store = vector_store_for(&app)?;
     let src_clone = source_path.clone();
     let name_clone = file_name.clone();
-    let emb_clone = embedding_model.clone();
     tokio::task::spawn_blocking(move || {
         store.upsert_document(
             &src_clone,
             &name_clone,
             char_count,
-            emb_clone.as_deref(),
+            None,
             &chunk_inputs,
         )
     })
@@ -436,8 +384,8 @@ pub async fn ingest_document(
         chunk_count,
         char_count,
         source_path,
-        has_embeddings,
-        embedding_model,
+        has_embeddings: false,
+        embedding_model: None,
     })
 }
 
@@ -1324,6 +1272,7 @@ pub fn save_rag_config(
     config: RagConfig,
 ) -> Result<(), String> {
     config.validate()?;
+    let config = config.lexical();
     let path = app
         .path()
         .app_config_dir()
@@ -1331,6 +1280,8 @@ pub fn save_rag_config(
         .join("rag-config.json");
     std::fs::create_dir_all(path.parent().ok_or("Invalid config directory")?)
         .map_err(|e| e.to_string())?;
+    let legacy = path.with_file_name("rag-config.pre-lexical.json");
+    if path.exists() && !legacy.exists() { std::fs::copy(&path, legacy).map_err(|e| e.to_string())?; }
     std::fs::write(
         path,
         serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
