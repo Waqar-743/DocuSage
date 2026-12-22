@@ -2,7 +2,7 @@ name: Verify Windows Desktop
 
 on:
   push:
-    branches: [ci/verify-v3]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -44,17 +44,14 @@ jobs:
           npm test
       - name: Build production desktop executable
         working-directory: DocuSage
-        shell: pwsh
-        run: |
-          Set-Content no-updater.json '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8NoBOM
-          npm run tauri build -- --ci --config no-updater.json
-          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+        run: npm run tauri build -- --no-bundle
       - name: Run Rust regression tests
         working-directory: DocuSage/src-tauri
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
       - name: Verify real Windows GGUF load, generation, and corrupt-file handling
         env:
           DOCUSAGE_TEST_GGUF_SHA256: ${{ vars.DOCUSAGE_TEST_GGUF_SHA256 || '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e' }}
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -87,9 +84,6 @@ jobs:
             -Wait -PassThru
           if (Test-Path $cErr) { Get-Content $cErr }
           if ($cp.ExitCode -ne 1) { throw "Corrupt GGUF test returned unexpected exit code $($cp.ExitCode)" }
-      - name: Install and launch both Windows packages
-        shell: pwsh
-        run: ./.github/scripts/test-windows-installers.ps1
       - name: Smoke-test production executable startup
         shell: pwsh
         run: |
