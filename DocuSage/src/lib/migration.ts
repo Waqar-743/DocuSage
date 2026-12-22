@@ -109,6 +109,9 @@ export function loadOrMigrateState(): PersistedV2State {
     const rawV2 = localStorage.getItem(V2_STORAGE_KEY);
     if (rawV2) {
       const parsed = JSON.parse(rawV2) as Partial<PersistedV2State>;
+      if (!Array.isArray(parsed.chats) || !parsed.chats.length || parsed.chats.some(c =>
+        !c.id || !Array.isArray(c.branches) || !c.branches.length || c.branches.some(b =>
+          !Array.isArray(b.messages) || b.messages.some(m => typeof m.text !== 'string')))) throw Error('Corrupt chat data');
       const chats = Array.isArray(parsed.chats) && parsed.chats.length > 0
         ? parsed.chats.map((c) => {
             const branches = Array.isArray(c.branches) && c.branches.length > 0
@@ -234,16 +237,32 @@ export function loadOrMigrateState(): PersistedV2State {
       return migrated;
     }
   } catch {
-    // Fall back cleanly if localStorage is corrupt or unavailable.
+    // Preserve the only copy even when a preference update follows startup.
+    try {
+      const raw = localStorage.getItem(V2_STORAGE_KEY) ?? localStorage.getItem(V1_STORAGE_KEY);
+      if (raw !== null && localStorage.getItem(recoveryKey) === null) localStorage.setItem(recoveryKey,raw);
+      if (raw !== null && localStorage.getItem(recoveryKey) !== raw) blocked = true;
+    } catch { blocked = true; }
   }
 
   return defaults;
 }
 
+const recoveryKey = 'docusage:unreadable-state';
+let blocked = false;
+export function recoveredState(): string | null { return localStorage.getItem(recoveryKey); }
+
 export function persistV2State(state: PersistedV2State): void {
   try {
-    localStorage.setItem(V2_STORAGE_KEY, JSON.stringify(state));
+    if (blocked) throw Error('Export unreadable data before replacing it');
+    const snapshot = JSON.stringify(state, (_key, value) => {
+      if (value?.alias && value?.evidence && !value.cited) {
+        return {...value, snippet: '', evidence: undefined};
+      }
+      return value;
+    });
+    localStorage.setItem(V2_STORAGE_KEY, snapshot);
   } catch {
-    // Ignore storage quota errors safely.
+    window.dispatchEvent(new Event('docusage-storage-error'));
   }
 }

@@ -19,3 +19,7 @@ All new entries below are **proposed** until marked implemented. Keep existing e
 - ContextCitation adds optional alias:string (E1), evidence:Evidence, cited:boolean. Only link exact supplied and cited aliases. Separate supplied excerpts, legacy snippets and provisional text. No verification badge. ChatMessageItem adds optional interrupted:boolean. Score display only in Advanced. Mark first editable paint in App.
 - Documents compareDocuments(leftId,rightId,question), comparison:DocumentComparison|null, comparing:boolean, comparisonError:string|null. API compareDocuments(leftId,rightId,question). DocumentComparison = {question:string,left:Evidence[],right:Evidence[]}. Render independent columns with reader links. Empty side means “not found in searched passages”. Chat saveComparison(comparison), ChatMessageItem.comparison?, API comparisonMarkdown(comparison,includeQuotes=false). No generated verdict until graded. Keep model compare separate.
 - Semantic and OCR packs unavailable until gates pass. No download or activation controls. No dependency changes planned.
+
+## Backup and retention (implemented)
+
+chat.exportBackupJson({paths:false, excerpts:false}) omits attachment paths and citation data by default. Warn that messages can contain quotations. chat.purgeEvidence(documentId) clears retained references for that ID. On docusage-storage-error warn that local changes are unsaved. migration.recoveredState() returns a preserved unreadable snapshot or null. Offer export before recovery. Imported paths and evidence are quarantined.

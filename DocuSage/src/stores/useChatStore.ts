@@ -89,7 +89,8 @@ type ChatState = {
   stopCompare: () => Promise<void>;
 
   // Export / Import Backup
-  exportBackupJson: () => string;
+  exportBackupJson: (options?: { paths?: boolean; excerpts?: boolean }) => string;
+  purgeEvidence: (documentId:string) => void;
   importBackupJson: (raw: string) => boolean;
   exportChatMarkdown: (chatId: string) => string;
   resetFromStorage: () => void;
@@ -781,12 +782,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  exportBackupJson: () => {
+  purgeEvidence: documentId => {
+    set(s => ({chats:s.chats.map(c => ({...c, branches:c.branches.map(b => ({...b,
+      messages:b.messages.map(m => m.telemetry ? {...m,telemetry:{...m.telemetry,
+        citations:m.telemetry.citations.filter(hit => hit.evidence?.documentId !== documentId)}} : m)
+    }))}))}));
+    syncPersist(get());
+  },
+  exportBackupJson: (options = {}) => {
     const { chats, folders, activeChatId, drafts } = get();
     const { theme, sidebarWidth, sidebarCollapsed } = useUiStore.getState();
     return JSON.stringify(
-      { version: 2, exportedAt: new Date().toISOString(), theme, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
-      null,
+      { version: 2, contents: 'Plaintext conversations, drafts, folders and interface settings. Message text may contain private quotes.', exportedAt: new Date().toISOString(), theme, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
+      (key, value) => {
+        if (!options.paths && key === 'attachedDocPaths') return [];
+        if (!options.paths && key === 'sourcePath') return '';
+        if (!options.excerpts && ['telemetry','comparison'].includes(key)) return undefined;
+        return value;
+      },
       2,
     );
   },
@@ -851,7 +864,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 function applyStreamChunk(requestId: string, token: string, done: boolean) {
   const { getState: get, setState: set } = useChatStore;
   const meta = get().activeStreams[requestId];
-  if (!meta) return;
+  if (!meta || stopped.has(requestId)) return;
 
   if (meta.kind === 'compare') {
     set((s) => ({

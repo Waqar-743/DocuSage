@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../lib/api';
 import { highlightCodeLine, parseMarkdownBlocks } from '../lib/markdown';
 import { loadOrMigrateState, V1_STORAGE_KEY, V2_STORAGE_KEY } from '../lib/migration';
+import { useDocumentStore } from './useDocumentStore';
 import { useChatStore } from './useChatStore';
 
 vi.mock('../lib/api', async (original) => {
@@ -123,5 +124,46 @@ describe('DocuSage v2 Stores & Utilities', () => {
     expect(tokens.some((t) => t.kind === 'keyword' && t.text === 'const')).toBe(true);
     expect(tokens.some((t) => t.kind === 'string' && t.text === '"hello"')).toBe(true);
     expect(tokens.some((t) => t.kind === 'comment')).toBe(true);
+  });
+});
+
+describe('evidence and consent', () => {
+  it('isolates sets and detaches from every chat after deletion', async () => {
+    const documents = useDocumentStore.getState();
+    const doc = await documents.ingestFile('/synthetic/scan.pdf');
+    expect(doc?.partialPages).toEqual([2]);
+    const id = doc!.id;
+    documents.saveSourceSet('Terms',[id]);
+    await documents.searchPassages([id], 'fee');
+    const hit = useDocumentStore.getState().results[0];
+    expect((await api.readEvidence(hit.id)).documentId).toBe(id);
+    await documents.searchPassages([id],'unmatched');
+    expect(useDocumentStore.getState().results).toEqual([]);
+    for (let n=0;n<2;n++) useChatStore.getState().createChat({attachedDocPaths:[doc!.path]});
+    await documents.removeDocument(doc!.path);
+    expect(useDocumentStore.getState().sourceSets).toHaveLength(0);
+    await expect(api.readEvidence(hit.id)).rejects.toThrow();
+    useChatStore.getState().resetFromStorage();
+    expect(useChatStore.getState().chats.some(c => c.attachedDocPaths.includes(doc!.path))).toBe(false);
+  });
+
+  it('denies full text without explicit approval and blocks strict offline', async () => {
+    const req = {requestId:'mock', providerId:'remote', history:[], prompt:'test', attachedPaths:['a']};
+    const plan = await api.prepareChat(req);
+    await expect(api.confirmChat(plan.planId)).rejects.toThrow();
+    await api.setNetworkMode('strictOffline');
+    await expect(api.prepareChat(req)).rejects.toThrow();
+    await api.setNetworkMode('localContent');
+  });
+
+  it('quarantines restored attachments and preserves corrupt data', () => {
+    useChatStore.getState().createChat({attachedDocPaths:['/untrusted.txt']});
+    const backup = useChatStore.getState().exportBackupJson({paths:true});
+    expect(useChatStore.getState().importBackupJson(backup)).toBe(true);
+    expect(useChatStore.getState().getActiveChat().attachedDocPaths).toEqual([]);
+    localStorage.setItem(V2_STORAGE_KEY,'{bad');
+    loadOrMigrateState();
+    expect(localStorage.getItem('docusage:unreadable-state')).toBe('{bad');
+    localStorage.clear();
   });
 });
