@@ -111,19 +111,6 @@ pub async fn chat_send(
     let api_key = api_key_for(&provider)?;
 
     let is_local = provider.provider == AiProviderKind::Local;
-    if is_local && !state.local_runtime.is_chat_loaded().await {
-        // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
-        if let Err(err) = load_model(app.clone(), state.clone(), None).await {
-            if state.has_active_downloads() && err.contains("No downloaded GGUF models") {
-                return Err(
-                    "Your local model is still downloading. Wait for the download on the main banner to finish, or switch to a cloud model."
-                        .to_string(),
-                );
-            }
-            return Err(err);
-        }
-    }
-
     let rag_cfg = state
         .rag_config
         .read()
@@ -142,7 +129,19 @@ pub async fn chat_send(
         None,
         None,
     )
-    .await;
+    .await.map_err(|e|e.to_string())?;
+    if is_local && !state.local_runtime.is_chat_loaded().await {
+        // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
+        if let Err(err) = load_model(app.clone(), state.clone(), None).await {
+            if state.has_active_downloads() && err.contains("No downloaded GGUF models") {
+                return Err(
+                    "Your local model is still downloading. Wait for the download on the main banner to finish, or switch to a cloud model."
+                        .to_string(),
+                );
+            }
+            return Err(err);
+        }
+    }
 
     // Emit live context telemetry immediately so the UI badge updates before the first token arrives.
     let _ = app.emit("chat-context", &prepared.telemetry);

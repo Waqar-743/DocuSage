@@ -5,19 +5,16 @@
 //! - `Full`: total attached text <= `full_context_threshold` (12,000 chars) & `!force_rag_always` -> inject verbatim.
 //! - `HybridRag`: > threshold (or forced) and embeddings + FTS5 used.
 //! - `Fts5Offline`: > threshold (or forced) and FTS5 BM25 used (zero ML/network required).
-//! - `Truncated`: fallback up to 48,000 chars only if indexing/search fails.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::services::document_pipeline::{
-    chunk_text_tokens, estimate_tokens, read_document_text_cached, DocumentCache,
+    estimate_tokens, read_document_text_cached, DocumentCache,
 };
-use crate::services::vector_store::{ChunkInput, MatchSource, RetrievedChunk, VectorStore};
+use crate::services::vector_store::{MatchSource, RetrievedChunk, VectorStore};
 use crate::state::RagConfig;
-
-pub const TRUNCATED_FALLBACK_MAX_CHARS: usize = 48_000;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +23,6 @@ pub enum ContextMode {
     Full,
     HybridRag,
     Fts5Offline,
-    Truncated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +47,18 @@ pub struct ContextTelemetry {
     pub citations: Vec<ContextCitation>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ContextError {
+    #[error("NoEvidence: No matching passages. Try broader keywords.")]
+    NoEvidence,
+    #[error("SourceUnavailable: Reimport {0}")]
+    SourceUnavailable(String),
+    #[error("BudgetExceeded: Increase the passage budget or reduce chunk size.")]
+    BudgetExceeded,
+    #[error("IndexError: {0}")]
+    IndexError(String),
+}
+
 pub struct PreparedContext {
     pub system_prompt: String,
     pub telemetry: ContextTelemetry,
@@ -69,10 +77,7 @@ pub fn general_system_prompt() -> String {
 fn build_full_context_prompt(docs: &[(String, String)]) -> String {
     let mut body = String::new();
     for (name, text) in docs {
-        body.push_str(&format!(
-            "=== Document: {name} ===\n{}\n\n",
-            text.trim()
-        ));
+        body.push_str(&format!("=== Document: {name} ===\n{}\n\n", text.trim()));
     }
     format!(
         "You are DocuSage, a private document assistant. Answer the user's question accurately using the attached document(s) below.\n\n\
@@ -120,9 +125,9 @@ pub async fn prepare_context(
     vector_store: &VectorStore,
     query_embedding: Option<&[f32]>,
     active_embedding_model: Option<&str>,
-) -> PreparedContext {
+) -> Result<PreparedContext, ContextError> {
     if attached_paths.is_empty() {
-        return PreparedContext {
+        return Ok(PreparedContext {
             system_prompt: general_system_prompt(),
             telemetry: ContextTelemetry {
                 request_id: request_id.to_string(),
@@ -133,7 +138,7 @@ pub async fn prepare_context(
                 citations: Vec::new(),
             },
             retrieved_chunks: Vec::new(),
-        };
+        });
     }
 
     // Load cached text for every readable attached file on disk; track canonical paths.
@@ -150,16 +155,15 @@ pub async fn prepare_context(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path_str.clone());
                 let trimmed = text.trim();
-                if !trimmed.is_empty() {
+                if trimmed.is_empty() {
+                    return Err(ContextError::SourceUnavailable(raw.clone()));
+                } else {
                     total_chars += trimmed.chars().count();
                     loaded_docs.push((path_str.clone(), name, trimmed.to_string()));
                     canonical_paths.push(path_str);
                 }
             }
-            Err(_) => {
-                // File may have been deleted on disk while remaining indexed in SQLite; keep path for retrieval.
-                canonical_paths.push(raw.clone());
-            }
+            Err(_) => return Err(ContextError::SourceUnavailable(raw.clone())),
         }
     }
 
@@ -185,7 +189,7 @@ pub async fn prepare_context(
                 match_source: MatchSource::Keyword,
             })
             .collect();
-        return PreparedContext {
+        return Ok(PreparedContext {
             telemetry: ContextTelemetry {
                 request_id: request_id.to_string(),
                 mode: ContextMode::Full,
@@ -196,127 +200,62 @@ pub async fn prepare_context(
             },
             system_prompt,
             retrieved_chunks: Vec::new(),
-        };
+        });
     }
 
-    // 2. Ensure any newly attached files that aren't indexed yet get indexed (FTS5 immediately available).
-    for (path, name, text) in &loaded_docs {
-        if !vector_store.has_document(path).unwrap_or(false) {
-            let pieces = chunk_text_tokens(text, config.chunk_size, config.chunk_overlap);
-            let inputs: Vec<ChunkInput> = pieces
-                .into_iter()
-                .enumerate()
-                .map(|(idx, content)| {
-                    let token_count = estimate_tokens(&content).max(1);
-                    ChunkInput {
-                        content,
-                        chunk_index: idx,
-                        token_count,
-                        embedding: None,
-                    }
-                })
-                .collect();
-            let _ = vector_store.upsert_document(
-                path,
-                name,
-                text.chars().count(),
-                None,
-                &inputs,
-            );
-        }
+    let search = vector_store
+        .hybrid_search(
+            query,
+            query_embedding,
+            active_embedding_model,
+            Some(&canonical_paths),
+            config.top_k,
+            config.token_budget,
+        )
+        .map_err(ContextError::IndexError)?;
+    if search.chunks.is_empty() {
+        return Err(if search.used_vectors || search.used_fts {
+            ContextError::BudgetExceeded
+        } else {
+            ContextError::NoEvidence
+        });
     }
-
-    // 3. Hybrid / FTS5 Offline retrieval within token budget.
-    if let Ok(search) = vector_store.hybrid_search(
-        query,
-        query_embedding,
-        active_embedding_model,
-        Some(&canonical_paths),
-        config.top_k,
-        config.token_budget,
-    ) {
-        if !search.chunks.is_empty() {
-            let mode = if search.used_vectors {
-                ContextMode::HybridRag
-            } else {
-                ContextMode::Fts5Offline
-            };
-            let system_prompt = build_rag_context_prompt(&search.chunks);
-            let citations: Vec<ContextCitation> = search
-                .chunks
-                .iter()
-                .map(|c| ContextCitation {
-                    document_name: c.document_name.clone(),
-                    source_path: c.source_path.clone(),
-                    chunk_index: c.chunk_index,
-                    score: c.score,
-                    snippet: c.content.chars().take(320).collect(),
-                    match_source: c.match_source.clone(),
-                })
-                .collect();
-            let est_tokens: usize = search.chunks.iter().map(|c| c.token_count).sum();
-            let total_chunk_chars: usize =
-                search.chunks.iter().map(|c| c.content.chars().count()).sum();
-            return PreparedContext {
-                telemetry: ContextTelemetry {
-                    request_id: request_id.to_string(),
-                    mode,
-                    estimated_tokens: est_tokens.max(estimate_tokens(&system_prompt)),
-                    total_chars: total_chunk_chars,
-                    document_count: canonical_paths.len(),
-                    citations,
-                },
-                system_prompt,
-                retrieved_chunks: search.chunks,
-            };
-        }
-    }
-
-    // 4. Truncated fallback (up to 48,000 chars) ONLY if indexing/retrieval failed.
-    if !loaded_docs.is_empty() {
-        let per_doc = (TRUNCATED_FALLBACK_MAX_CHARS / loaded_docs.len()).max(2_000);
-        let truncated: Vec<(String, String)> = loaded_docs
-            .iter()
-            .map(|(_, name, text)| (name.clone(), text.chars().take(per_doc).collect()))
-            .collect();
-        let system_prompt = build_full_context_prompt(&truncated);
-        let citations: Vec<ContextCitation> = loaded_docs
-            .iter()
-            .map(|(path, name, text)| ContextCitation {
-                document_name: name.clone(),
-                source_path: path.clone(),
-                chunk_index: 0,
-                score: 0.5,
-                snippet: text.chars().take(280).collect(),
-                match_source: MatchSource::Keyword,
-            })
-            .collect();
-        return PreparedContext {
-            telemetry: ContextTelemetry {
-                request_id: request_id.to_string(),
-                mode: ContextMode::Truncated,
-                estimated_tokens: estimate_tokens(&system_prompt),
-                total_chars: total_chars.min(TRUNCATED_FALLBACK_MAX_CHARS),
-                document_count: loaded_docs.len(),
-                citations,
-            },
-            system_prompt,
-            retrieved_chunks: Vec::new(),
-        };
-    }
-
-    PreparedContext {
-        system_prompt: general_system_prompt(),
+    let mode = if search.used_vectors {
+        ContextMode::HybridRag
+    } else {
+        ContextMode::Fts5Offline
+    };
+    let system_prompt = build_rag_context_prompt(&search.chunks);
+    let citations: Vec<ContextCitation> = search
+        .chunks
+        .iter()
+        .map(|c| ContextCitation {
+            document_name: c.document_name.clone(),
+            source_path: c.source_path.clone(),
+            chunk_index: c.chunk_index,
+            score: c.score,
+            snippet: c.content.chars().take(320).collect(),
+            match_source: c.match_source.clone(),
+        })
+        .collect();
+    let est_tokens: usize = search.chunks.iter().map(|c| c.token_count).sum();
+    let total_chunk_chars: usize = search
+        .chunks
+        .iter()
+        .map(|c| c.content.chars().count())
+        .sum();
+    return Ok(PreparedContext {
         telemetry: ContextTelemetry {
             request_id: request_id.to_string(),
-            mode: ContextMode::None,
-            estimated_tokens: 0,
-            total_chars: 0,
-            document_count: 0,
-            citations: Vec::new(),
+            mode,
+            estimated_tokens: est_tokens.max(estimate_tokens(&system_prompt)),
+            total_chars: total_chunk_chars,
+            document_count: canonical_paths.len(),
+            citations,
         },
-        retrieved_chunks: Vec::new(),
-    }
+        system_prompt,
+        retrieved_chunks: search.chunks,
+    });
 }
 
 pub fn context_appendix(chunks: &[RetrievedChunk]) -> String {
@@ -353,16 +292,40 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docusage-ctx-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let small = dir.join("small.md");
-        std::fs::write(&small, "DocuSage uses SQLite FTS5 and cosine similarity for offline RAG.").unwrap();
+        std::fs::write(
+            &small,
+            "DocuSage uses SQLite FTS5 and cosine similarity for offline RAG.",
+        )
+        .unwrap();
 
         let store = VectorStore::new(dir.join("vectors.db"));
         let cache = DocumentCache::new();
         let mut cfg = RagConfig::default();
 
         // No docs -> None
-        let empty = prepare_context("r0", "hello", &[], &cfg, &cache, &store, None, None).await;
+        let empty = prepare_context("r0", "hello", &[], &cfg, &cache, &store, None, None)
+            .await
+            .unwrap();
         assert_eq!(empty.telemetry.mode, ContextMode::None);
 
+        let canonical = std::fs::canonicalize(&small)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        store
+            .upsert_document(
+                &canonical,
+                "small.md",
+                60,
+                None,
+                &[crate::services::vector_store::ChunkInput {
+                    content: std::fs::read_to_string(&small).unwrap(),
+                    chunk_index: 0,
+                    token_count: 16,
+                    embedding: None,
+                }],
+            )
+            .unwrap();
         // Small doc -> Full verbatim
         let full = prepare_context(
             "r1",
@@ -374,7 +337,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(full.telemetry.mode, ContextMode::Full);
         assert!(full.system_prompt.contains("SQLite FTS5"));
 
@@ -390,10 +354,25 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(forced.telemetry.mode, ContextMode::Fts5Offline);
         assert!(!forced.telemetry.citations.is_empty());
 
+        assert!(matches!(
+            prepare_context(
+                "r3",
+                "unrelated",
+                &[canonical],
+                &cfg,
+                &cache,
+                &store,
+                None,
+                None
+            )
+            .await,
+            Err(ContextError::NoEvidence)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
