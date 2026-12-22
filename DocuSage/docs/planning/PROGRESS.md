@@ -17,7 +17,7 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 ## Needs owner
 
 - Production signing custody, recovery, release approval and repository licence. Manual downloads only until qualified.
-- Reviewed GGUF digest for reference runs. Reviewed English encoder, redistribution permission, digest and reference vectors for Phase 4.
+- Set repository variable DOCUSAGE_TEST_GGUF_SHA256 to the reviewed SHA-256 of Qwen 2.5 1.5B Instruct Q4_K_M for live Windows dispatch and release checks. A missing pin stops the live test before download. Reviewed English encoder, redistribution permission, digest and reference vectors for Phase 4.
 - Confirm OCR demand and supply reviewed PDFium helper, Tesseract, English data, redistribution terms and representative scan fixtures for Phase 6.
 - Reference machines, independent reviewers and any paid provider credentials for live qualification. Synthetic tests use no real user documents or keys.
 
@@ -31,7 +31,9 @@ Both harnesses run only under Rust tests. They have no download or activation co
 
 ## Measurement log
 
-Through Phase 6 both debug and release Rust suites passed 59 tests with five opt-in checks skipped. Worker privacy regression coverage increased the debug count to 60. TypeScript and 21 Vitest tests passed. A clean frontend install in an isolated copy also passed check, unit tests and one Playwright website smoke test during development. The separate website privacy assertion still fails. The Windows no-bundle build started before the last search, reader and worker edits, so repeat it at release.
+Debug and release custom-protocol Rust suites each passed 60 tests with five opt-in checks skipped. One release run exposed a race in the log tail test. Isolating its fixture and writing crash reports to the worker's own log fixed the failure on rerun. TypeScript and 21 Vitest tests passed. A clean frontend install in an isolated copy also passed check, unit tests and one Playwright website smoke test during development. The separate website privacy assertion still fails.
+
+The Windows no-bundle build started before the last search, reader and worker edits, so repeat it at release. The executable rejected a corrupt GGUF with exit code 1. Four offline PowerShell checks of the CI download helper covered absent and incorrect pins, failed transfer, successful verification and staging cleanup. No live model was downloaded or run.
 
 The final lexical run found all expected top-five passages on 130/150 answerable questions (86.7%, below the 90% gate). Exact 50/50, table 20/20, follow-up 20/20, multi-file 20/20 with both sides, paraphrase 20/40. Span recall was 150/170. All 30 unanswerable and 20 wrong-scope searches returned no hits. This measures retrieval only. No model or grader was involved.
 
@@ -39,7 +41,7 @@ Run the synthetic diagnostic with `cargo test --locked --lib lexical_quality -- 
 
 Windows 10 Pro, approximately 8 GB visible RAM. The release custom-protocol harness with LTO disabled measured 30 imports per fixture. Text median 325 ms, p95 528 ms, maximum 577 ms. PDF median 1,301 ms, p95 1,495 ms, maximum 1,825 ms. Full-library debug search at 100k chunks had p95 731 ms. These runs do not qualify the Windows 11 reference targets.
 
-The debug and release custom-protocol suites both passed 53 tests with four ignored after updating native dependencies. Coverage includes interrupted staging, WAL copy, invalid future schema, FTS repair, 10k messages and shared branch prefixes. The first concurrent release attempt used a dependency graph from before the manifest edit and failed. A fresh locked run passed.
+An earlier migration checkpoint passed 53 tests with four ignored in both Rust profiles after updating native dependencies. Coverage includes interrupted staging, WAL copy, invalid future schema, FTS repair, 10k messages and shared branch prefixes. The first concurrent release attempt used a dependency graph from before the manifest edit and failed. A fresh locked run passed.
 
 Local Windows GNU debug diagnostics only. Earlier local logs recorded 30 clean imports per fixture with p95 of 1.355 s for 1 MiB text and 3.087 s for 50 text PDF pages. The prior scoped runner recorded p95 of 27.35 ms at 10k chunks and 118.17 ms at 100k for 500 eligible rows. These are backend timings on this machine, without the WebView.
 

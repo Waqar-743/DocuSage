@@ -86,6 +86,8 @@ jobs:
         working-directory: DocuSage/src-tauri
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
       - name: Verify real Windows GGUF load, generation, and corrupt-file handling
+        env:
+          DOCUSAGE_TEST_GGUF_SHA256: ${{ vars.DOCUSAGE_TEST_GGUF_SHA256 }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -95,11 +97,7 @@ jobs:
           $modelPath = Join-Path $testDir 'qwen2.5-1.5b-instruct-q4_k_m.gguf'
           $env:DOCUSAGE_ENGINE_LOG = Join-Path $testDir 'local-engine.log'
 
-          Write-Output 'Downloading Qwen 2.5 1.5B Instruct Q4_K_M GGUF for live Windows inference verification...'
-          curl.exe -fSL --retry 3 --retry-delay 5 `
-            -o $modelPath `
-            'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf'
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download Qwen 2.5 1.5B GGUF (exit $LASTEXITCODE)" }
+          ./.github/scripts/get-test-gguf.ps1 -Destination $modelPath
 
           $stdout = Join-Path $testDir 'selftest-stdout.txt'
           $stderr = Join-Path $testDir 'selftest-stderr.txt'
