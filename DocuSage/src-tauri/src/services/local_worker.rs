@@ -480,7 +480,7 @@ impl SupervisedWorker {
         }
         parts.push(format!("Diagnostic log: {}", self.log_path.display()));
         let report = parts.join(" ");
-        local_log::log_line("supervisor_crash_report", &report);
+        local_log::log_line_at(&self.log_path, "supervisor_crash_report", &report);
         report
     }
 

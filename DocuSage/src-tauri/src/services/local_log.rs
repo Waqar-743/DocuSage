@@ -49,21 +49,24 @@ pub fn resolve_log_path() -> PathBuf {
 
 /// Append a single line to the engine diagnostic log and `sync_all()` immediately.
 pub fn log_line(stage: &str, message: &str) {
-    let path = resolve_log_path();
+    log_line_at(&resolve_log_path(), stage, message);
+}
+
+pub(super) fn log_line_at(path: &Path, stage: &str, message: &str) {
     let _guard = WRITE_LOCK.lock().ok();
 
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
-    if let Ok(meta) = fs::metadata(&path) {
+    if let Ok(meta) = fs::metadata(path) {
         if meta.len() > MAX_LOG_BYTES {
             let rotated = path.with_extension("log.prev");
-            let _ = fs::rename(&path, &rotated);
+            let _ = fs::rename(path, &rotated);
         }
     }
 
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
 
@@ -157,10 +160,13 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("docusage-log-test-{}.log", std::process::id()));
         let _ = fs::remove_file(&tmp);
-        init_log_path(tmp.clone());
-        log_line("backend_init", "initializing llama.cpp");
-        log_line("model_load", "loading test.gguf");
-        let tail = read_tail_lines(&tmp, 5);
+        // Other tests can generate diagnostics concurrently. Never redirect
+        // process-wide logging into this fixture or assert on unrelated lines.
+        log_line_at(&tmp, "prior", "outside the requested tail");
+        log_line_at(&tmp, "backend_init", "initializing llama.cpp");
+        log_line_at(&tmp, "model_load", "loading test.gguf");
+        let tail = read_tail_lines(&tmp, 2);
+        assert_eq!(tail.len(), 2);
         assert!(tail.iter().any(|l| l.contains("[backend_init]")));
         assert!(tail.iter().any(|l| l.contains("[model_load]")));
         let _ = fs::remove_file(&tmp);
