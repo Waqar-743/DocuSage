@@ -134,9 +134,22 @@ async fn context(
     app: &tauri::AppHandle,
     state: &AppState,
     req: &ChatSendRequest,
+    local: bool,
 ) -> Result<PreparedContext, String> {
-    let config = state.rag_config.read().unwrap().clone().lexical();
+    let mut config = state.rag_config.read().unwrap().clone().lexical();
     config.validate()?;
+    if !req.attached_paths.is_empty() {
+        let window = if local {
+            state.local_runtime.context_length().unwrap_or(2048)
+        } else {
+            8192
+        };
+        config.token_budget = crate::services::context_budget::passage_limit(
+            window,
+            &req.prompt,
+            config.token_budget,
+        )?;
+    }
     let store = vector_store_for(app)?;
     prepare_context(
         &req.request_id,
@@ -156,14 +169,15 @@ async fn context(
 pub async fn prepare_chat(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-    req: ChatSendRequest,
+    mut req: ChatSendRequest,
 ) -> Result<ChatPlan, String> {
     state.online()?;
     let handle = state.register_request(&req.request_id)?;
     let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let destination = effective_base_url(&provider, None)?;
     let model = effective_model(&provider, req.model_override.as_deref())?;
-    let prepared = context(&app, &state, &req).await?;
+    crate::services::context_budget::compact(&mut req.history, 6000);
+    let prepared = context(&app, &state, &req, false).await?;
     let plan_id = uuid::Uuid::new_v4().to_string();
     let mut plans = state.plans.lock().unwrap();
     plans.retain(|_, p| p.until > std::time::Instant::now() && p.req.request_id != req.request_id);
@@ -233,7 +247,7 @@ async fn execute(
     if is_local == approval.is_some() {
         return Err("Provider changed or remote review required".into());
     }
-    let prepared = context(&app, &state, &req).await?;
+    let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local)=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
     if let Some((plan, full)) = approval {
         state.online()?;
         if plan.until <= std::time::Instant::now()
@@ -250,7 +264,16 @@ async fn execute(
     let api_key = api_key_for(&provider)?;
     if is_local && !state.local_runtime.is_chat_loaded().await {
         // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
-        if let Err(err) = load_model(app.clone(), state.clone(), None).await {
+        let load = tokio::select! {
+            result=load_model(app.clone(),state.clone(),None)=>result,
+            _=handle.token.cancelled()=>{
+                let mut persisted=read_persisted_local_state(&app);
+                persisted.loading_in_progress=None;
+                write_persisted_local_state(&app,&persisted);
+                return Err("Cancelled".into())
+            }
+        };
+        if let Err(err) = load {
             if state.has_active_downloads() && err.contains("No downloaded GGUF models") {
                 return Err(
                     "Your local model is still downloading. Wait for the download on the main banner to finish, or switch to a cloud model."
@@ -305,6 +328,9 @@ async fn execute(
         };
     }
 
+    if !stopped {
+        crate::services::citations::mark(&reply, &mut prepared.telemetry);
+    }
     Ok(ChatSendResponse {
         reply,
         stopped,

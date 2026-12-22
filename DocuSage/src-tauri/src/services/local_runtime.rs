@@ -191,6 +191,7 @@ impl LocalRuntimeManager {
         }
     }
 
+    pub fn context_length(&self)->Option<usize>{self.meta.read().ok()?.context_length}
     pub fn is_busy(&self) -> bool {
         self.meta
             .read()
@@ -333,7 +334,7 @@ impl LocalRuntimeManager {
         write_persisted_local_state(app, &persisted);
 
         let load_res =
-            local_worker::spawn_and_load_with_fallback(gguf_path, ctx_size, log_path).await;
+            tokio::time::timeout(std::time::Duration::from_secs(120),local_worker::spawn_and_load_with_fallback(gguf_path, ctx_size, log_path)).await.unwrap_or_else(|_|Err("Local model load timed out".into()));
 
         persisted.loading_in_progress = None;
 
@@ -422,7 +423,10 @@ impl LocalRuntimeManager {
         grounded: bool,
         cancel_token: CancellationToken,
     ) -> Result<(String, bool), String> {
-        let _op = self.op_lock.lock().await;
+        let _op = tokio::select!{
+            _=cancel_token.cancelled()=>return Ok((String::new(),true)),
+            guard=self.op_lock.lock()=>guard
+        };
 
         let pairs = history_to_pairs(history);
         let temp = if grounded {
@@ -434,7 +438,7 @@ impl LocalRuntimeManager {
             system_prompt: system_prompt.to_string(),
             history: pairs,
             user_message: prompt.to_string(),
-            max_tokens: 1536,
+            max_tokens: (self.context_length().unwrap_or(2048)/4).min(512) as u32,
             temperature: temp,
             top_p: 0.95,
             enable_thinking: false,

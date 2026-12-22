@@ -587,11 +587,11 @@ impl SupervisedWorker {
         })
         .await?;
 
-        let mut cancel_sent = false;
+        let mut cancel_deadline = None;
         loop {
-            let line_res = if cancel_sent {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
+            let line_res = if let Some(deadline) = cancel_deadline {
+                match tokio::time::timeout_at(
+                    deadline,
                     self.stdout_lines.next_line(),
                 )
                 .await
@@ -600,6 +600,7 @@ impl SupervisedWorker {
                     Err(_) => {
                         let _ = self.child.start_kill();
                         self.alive = false;
+                        let _=tokio::time::timeout(Duration::from_secs(1),self.child.wait()).await;
                         return Ok(WorkerGenerateOutcome {
                             reply: String::new(),
                             stopped: true,
@@ -611,8 +612,9 @@ impl SupervisedWorker {
             } else {
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        cancel_sent = true;
-                        let _ = self.send_request(&WorkerRequest::Cancel).await;
+                        let deadline=tokio::time::Instant::now()+Duration::from_secs(3);
+                        cancel_deadline=Some(deadline);
+                        let _ = tokio::time::timeout_at(deadline,self.send_request(&WorkerRequest::Cancel)).await;
                         continue;
                     }
                     res = self.stdout_lines.next_line() => res,
@@ -622,7 +624,7 @@ impl SupervisedWorker {
             match line_res {
                 Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
                     Ok(WorkerEvent::Token { text }) => {
-                        on_token(&text);
+                        if !cancel.is_cancelled(){on_token(&text);}
                     }
                     Ok(WorkerEvent::Done {
                         reply,
@@ -632,7 +634,7 @@ impl SupervisedWorker {
                     }) => {
                         return Ok(WorkerGenerateOutcome {
                             reply,
-                            stopped,
+                            stopped: stopped || cancel.is_cancelled(),
                             generated_tokens,
                             duration_ms,
                         });
