@@ -87,11 +87,17 @@ describe('DocuSage v2 Stores & Utilities', () => {
   });
 
   it('runs Model Compare across multiple models concurrently', async () => {
-    await useChatStore.getState().runCompare('Compare offline vs online', [
+    const sending = useChatStore.getState().runCompare('Compare offline vs online', [
       { id: 't1', providerId: 'local', providerName: 'Local GGUF', model: 'llama-3.2-1b' },
       { id: 't2', providerId: 'gemini', providerName: 'Google Gemini', model: 'gemini-2.5-flash' },
     ]);
 
+    await vi.waitFor(() => expect(useChatStore.getState().pendingPlans).toHaveLength(1));
+    const plan = useChatStore.getState().pendingPlans[0];
+    expect(plan.model).toBe('gemini-2.5-flash');
+    await useChatStore.getState().confirmPlan(plan.planId);
+    await sending;
+    await expect(api.confirmChat(plan.planId)).rejects.toThrow();
     const results = useChatStore.getState().compareResults;
     expect(results).toHaveLength(2);
     expect(results[0].text).toContain('llama-3.2-1b');

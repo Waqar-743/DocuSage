@@ -55,6 +55,7 @@ function sanitizeMessages(messages: LegacyMessage[] | ChatMessageItem[] | undefi
       text,
       createdAt: 'createdAt' in m && typeof m.createdAt === 'number' ? m.createdAt : now,
       isStreaming: false,
+      interrupted: wasInterrupted || ("interrupted" in m && Boolean(m.interrupted)),
       isError: Boolean(m.isError) || (wasInterrupted && !m.text?.trim()),
       providerLabel: 'providerLabel' in m ? m.providerLabel : undefined,
       modelLabel: 'modelLabel' in m ? m.modelLabel : undefined,

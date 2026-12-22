@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import * as api from '../lib/api';
 import { createEmptyChat, loadOrMigrateState, persistV2State } from '../lib/migration';
 import type {
-  ChatBranch,
+  ChatPlan, ChatBranch,
   ChatFolder,
   ChatMessageItem,
   ChatSession,
@@ -31,6 +31,11 @@ export type SearchMatch = {
 };
 
 type ChatState = {
+  pendingPlans: ChatPlan[];
+  confirmPlan: (id: string) => Promise<void>;
+  cancelPlan: (id: string) => Promise<void>;
+  excludeHistory: (id: string) => Promise<void>;
+  detachEverywhere: (path: string) => void;
   chats: ChatSession[];
   folders: ChatFolder[];
   activeChatId: string;
@@ -138,9 +143,70 @@ const scheduleFrame: (cb: () => void) => number =
     ? (cb) => requestAnimationFrame(cb)
     : (cb) => setTimeout(cb, 16) as unknown as number;
 
+type Decision = 'send' | 'cancel' | 'exclude';
+const reviews = new Map<string, (decision: Decision) => void>();
+const stopped = new Set<string>();
+
+async function stopRequest(id: string) {
+  const plan = useChatStore.getState().pendingPlans.find(p => p.requestId === id);
+  if (plan) reviews.get(plan.planId)?.('cancel');
+  stopped.add(id);
+  await api.stopChat(id).catch(() => {});
+}
+
+function cancelReviews(chatId?: string) {
+  const {activeStreams} = useChatStore.getState();
+  for (const [id, meta] of Object.entries(activeStreams)) {
+    if ((!chatId || meta.chatId === chatId) && reviewing.has(id)) void stopRequest(id);
+  }
+}
+
+const reviewing = new Set<string>();
+async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse> {
+  const id = req.requestId;
+  try {
+    if (req.providerId === 'local') return await api.chatSend(req);
+    reviewing.add(id);
+    while (true) {
+      const plan = await api.prepareChat(req);
+      if (stopped.has(id)) {
+        await api.stopChat(id);
+        throw Error('Review cancelled');
+      }
+      const decision = await new Promise<Decision>(resolve => {
+        const timer = setTimeout(() => reviews.get(plan.planId)?.('cancel'), Math.max(0, plan.expiresAt - Date.now()));
+        reviews.set(plan.planId, choice => {
+          clearTimeout(timer);
+          reviews.delete(plan.planId);
+          useChatStore.setState(s => ({pendingPlans: s.pendingPlans.filter(p => p.planId !== plan.planId)}));
+          resolve(choice);
+        });
+        useChatStore.setState(s => ({pendingPlans: [...s.pendingPlans, plan]}));
+      });
+      if (decision === 'send' && !stopped.has(id)) {
+        reviewing.delete(id);
+        return await api.confirmChat(plan.planId, plan.telemetry.mode === 'full');
+      }
+      await api.stopChat(id);
+      if (decision !== 'exclude') throw Error('Review cancelled or expired');
+      req = {...req, history: []};
+    }
+  } finally {
+    reviewing.delete(id);
+    stopped.delete(id);
+  }
+}
+
 const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
+  pendingPlans: [],
+  confirmPlan: async id => { reviews.get(id)?.('send'); },
+  cancelPlan: async id => { reviews.get(id)?.('cancel'); },
+  excludeHistory: async id => { reviews.get(id)?.('exclude'); },
+  detachEverywhere: path => {
+    for (const chat of get().chats) if (chat.attachedDocPaths.includes(path)) get().detachDocFromChat(chat.id, path);
+  },
   chats: boot.chats,
   folders: boot.folders,
   activeChatId: boot.activeChatId,
@@ -209,7 +275,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ([, meta]) => meta.kind === 'chat' && meta.chatId === chatId,
     );
     for (const [reqId] of runningEntries) {
-      void api.stopChat(reqId).catch(() => {});
+      void stopRequest(reqId);
     }
     set((s) => {
       const remaining = s.chats.filter((c) => c.id !== chatId);
@@ -322,6 +388,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   attachDocToChat: (chatId, path) => {
+    cancelReviews(chatId);
     set((s) => ({
       chats: s.chats.map((c) =>
         c.id === chatId && !c.attachedDocPaths.includes(path)
@@ -333,6 +400,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   detachDocFromChat: (chatId, path) => {
+    cancelReviews(chatId);
     set((s) => ({
       chats: s.chats.map((c) =>
         c.id === chatId
@@ -344,6 +412,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   setDraft: (chatId, value) => {
+    cancelReviews(chatId);
     set((s) => ({ drafts: { ...s.drafts, [chatId]: value } }));
     schedulePersist(get);
   },
@@ -463,7 +532,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
 
     const history = branch.messages
-      .filter((m) => !m.isError && m.text.trim().length > 0)
+      .filter((m) => !m.isError && !m.interrupted && !m.isStreaming && m.text.trim().length > 0)
       .slice(-16)
       .map((m) => ({ sender: m.sender, text: m.text }));
 
@@ -493,7 +562,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     syncPersist(get());
 
     try {
-      const response = await api.chatSend({
+      const response = await dispatch({
         prompt,
         history,
         requestId,
@@ -521,7 +590,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                             m.id === botMsgId
                               ? {
                                   ...m,
-                                  text: response.reply || m.text,
+                                  text: response.reply || m.text, interrupted: response.stopped,
                                   isStreaming: false,
                                   telemetry: response.telemetry,
                                 }
@@ -617,7 +686,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ([, meta]) => meta.kind === 'chat' && meta.chatId === activeChat.id,
     );
     for (const [reqId] of entries) {
-      await api.stopChat(reqId).catch(() => {});
+      await stopRequest(reqId);
     }
   },
 
@@ -627,6 +696,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   runCompare: async (rawPrompt, targets) => {
     const prompt = rawPrompt.trim();
     if (!prompt || targets.length < 2) return;
+    if (targets.filter(t => t.providerId === 'local').length > 1) {
+      useUiStore.getState().pushToast('error', 'Choose only one built-in model.');
+      return;
+    }
 
     const chat = get().getActiveChat();
     const attachedPaths = chat.attachedDocPaths;
@@ -661,7 +734,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const target = targets[idx];
         const t0 = performance.now();
         try {
-          const res = await api.chatSend({
+          const res = await dispatch({
             prompt,
             history: [],
             requestId: col.requestId,
@@ -677,7 +750,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               activeStreams: streams,
               compareResults: s.compareResults.map((r) =>
                 r.requestId === col.requestId
-                  ? { ...r, text: res.reply || r.text, isStreaming: false, durationMs, telemetry: res.telemetry }
+                  ? { ...r, text: res.reply || r.text, isError: res.stopped, isStreaming: false, durationMs, telemetry: res.telemetry }
                   : r,
               ),
             };
@@ -704,7 +777,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   stopCompare: async () => {
     const entries = Object.entries(get().activeStreams).filter(([, m]) => m.kind === 'compare');
     for (const [reqId] of entries) {
-      await api.stopChat(reqId).catch(() => {});
+      await stopRequest(reqId);
     }
   },
 
@@ -722,6 +795,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed.chats) || parsed.chats.length === 0) return false;
+      if (parsed.version !== 2 || Object.keys(get().activeStreams).length) return false;
+      const ids = new Set<string>();
+      for (const c of parsed.chats) {
+        if (!c.id || typeof c.id !== 'string' || ids.has(c.id) || typeof c.name !== 'string' || !Array.isArray(c.branches)) return false;
+        ids.add(c.id);
+        if (!c.branches.some((b: ChatBranch) => b.id === c.activeBranchId)) return false;
+        c.attachedDocPaths = [];
+        for (const b of c.branches) {
+          if (!b.id || !Array.isArray(b.messages)) return false;
+          for (const m of b.messages) {
+            if (typeof m.text !== 'string' || !['bot','user'].includes(m.sender) || !m.id) return false;
+            if (m.isStreaming) m.interrupted = true;
+            m.isStreaming = false;
+            delete m.telemetry;
+            delete m.comparison;
+          }
+        }
+      }
+      if (Object.values(parsed.drafts ?? {}).some(v => typeof v !== 'string')) return false;
       const activeChatId = parsed.chats.some((c: ChatSession) => c.id === parsed.activeChatId)
         ? parsed.activeChatId
         : parsed.chats[0].id;

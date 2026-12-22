@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
-  AiProviderConfig,
+  ChatPlan, NetworkMode, AiProviderConfig,
   AiProviderConfigInput,
   AssistantSettings,
   AssistantStatus,
@@ -152,7 +152,10 @@ export async function chatSend(req: ChatSendRequest): Promise<ChatSendResponse> 
 }
 
 export async function stopChat(requestId: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    for (const [id, review] of mockReviews) if (review.req.requestId === requestId) mockReviews.delete(id);
+    return;
+  }
   await invoke<void>('stop_chat', { requestId });
 }
 
@@ -475,11 +478,47 @@ export async function testAiProviderConnection(providerId: string): Promise<Prov
 
 /** Open an http(s) URL in the user's default browser (or a new tab in preview). */
 export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauri() && mockMode === "strictOffline") throw Error("Strict offline");
   if (!/^https?:\/\//i.test(url)) throw new Error('Only http(s) links can be opened');
   if (isTauri()) {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
+    await invoke('open_external', { url });
     return;
   }
   window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+let mockMode: NetworkMode = 'localContent';
+const mockReviews = new Map<string, { plan: ChatPlan; req: ChatSendRequest }>();
+export async function getNetworkMode(): Promise<NetworkMode> {
+  return isTauri() ? invoke('get_network_mode') : mockMode;
+}
+export async function setNetworkMode(mode: NetworkMode): Promise<void> {
+  if (isTauri()) return invoke('set_network_mode', { mode });
+  mockMode = mode;
+  if (mode === 'strictOffline') mockReviews.clear();
+}
+export async function prepareChat(req: ChatSendRequest): Promise<ChatPlan> {
+  if (isTauri()) return invoke('prepare_chat', { req });
+  if (mockMode === 'strictOffline') throw Error('Strict offline');
+  const systemPrompt = req.attachedPaths.length
+    ? 'Use the following simulated passage. Cancellation requires thirty days of notice.'
+    : 'You are a helpful assistant.';
+  const plan: ChatPlan = {
+    planId: crypto.randomUUID(), requestId: req.requestId, destination: 'https://preview.invalid/v1',
+    model: req.modelOverride || req.providerId || 'preview', prompt: req.prompt, history: req.history,
+    systemPrompt, expiresAt: Date.now() + 60000,
+    telemetry: { requestId: req.requestId, citations: [], documentCount: req.attachedPaths.length,
+      mode: req.attachedPaths.length ? 'full' : 'none', estimatedTokens: 28, totalChars: systemPrompt.length },
+  };
+  mockReviews.set(plan.planId, structuredClone({ plan, req }));
+  return plan;
+}
+export async function confirmChat(planId: string, approveFull = false): Promise<ChatSendResponse> {
+  if (isTauri()) return invoke('confirm_chat', { planId, approveFull });
+  const pending = mockReviews.get(planId);
+  mockReviews.delete(planId);
+  if (!pending || pending.plan.expiresAt <= Date.now() || (pending.plan.telemetry.mode === 'full' && !approveFull))
+    throw Error('Review required');
+  await mockDelay(100);
+  return { reply: 'Simulated reply from ' + pending.plan.model, stopped: false, telemetry: pending.plan.telemetry };
 }

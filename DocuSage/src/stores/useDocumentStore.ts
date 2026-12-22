@@ -1,9 +1,12 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
-import type { ContextTelemetry, IndexedDocument } from '../types';
+import { useChatStore } from "./useChatStore";
+import type { NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
 import { useUiStore } from './useUiStore';
 
 type DocumentState = {
+  networkMode: NetworkMode;
+  setNetworkMode: (mode: NetworkMode) => Promise<void>;
   documents: IndexedDocument[];
   allowedExtensions: string[];
   ingestingPaths: Record<string, boolean>;
@@ -18,6 +21,12 @@ type DocumentState = {
 };
 
 export const useDocumentStore = create<DocumentState>((set) => ({
+  networkMode: 'localContent',
+  setNetworkMode: async mode => {
+    await api.setNetworkMode(mode);
+    set({networkMode: mode});
+    if (mode === 'strictOffline') for (const plan of useChatStore.getState().pendingPlans) await useChatStore.getState().cancelPlan(plan.planId);
+  },
   documents: [],
   allowedExtensions: [...api.DEFAULT_ALLOWED_EXTENSIONS],
   ingestingPaths: {},
@@ -26,12 +35,12 @@ export const useDocumentStore = create<DocumentState>((set) => ({
 
   hydrateDocuments: async () => {
     try {
-      const [docs, exts] = await Promise.all([
+      const [docs, exts, networkMode] = await Promise.all([
         api.listIndexedDocuments(),
-        api.getAllowedExtensions(),
+        api.getAllowedExtensions(), api.getNetworkMode(),
       ]);
       set({
-        documents: Array.isArray(docs) ? docs : [],
+        networkMode, documents: Array.isArray(docs) ? docs : [],
         allowedExtensions: Array.isArray(exts) && exts.length > 0 ? exts : [...api.DEFAULT_ALLOWED_EXTENSIONS],
       });
     } catch {
@@ -90,6 +99,7 @@ export const useDocumentStore = create<DocumentState>((set) => ({
   removeDocument: async (filePath) => {
     try {
       await api.deleteDocument(filePath);
+      useChatStore.getState().detachEverywhere(filePath);
       set((s) => ({ documents: s.documents.filter((d) => d.path !== filePath) }));
       useUiStore.getState().pushToast('info', 'Removed document from local SQLite index.');
     } catch (err) {

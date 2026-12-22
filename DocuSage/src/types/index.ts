@@ -257,6 +257,7 @@ export type ChatMessageItem = {
   sender: 'user' | 'bot';
   text: string;
   createdAt: number;
+  interrupted?: boolean;
   isStreaming?: boolean;
   isError?: boolean;
   requestId?: string;
@@ -322,4 +323,17 @@ export type ToastItem = {
   message: string;
   dedupeKey?: string;
   action?: ToastAction;
+};
+
+export type NetworkMode = 'localContent' | 'strictOffline';
+export type ChatPlan = {
+  planId: string;
+  requestId: string;
+  destination: string;
+  model: string;
+  prompt: string;
+  history: ChatHistoryMessage[];
+  systemPrompt: string;
+  expiresAt: number;
+  telemetry: ContextTelemetry;
 };
