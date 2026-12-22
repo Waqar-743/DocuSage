@@ -93,7 +93,7 @@ pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
     }
 }
 
-/// Return the last recorded `[stage]` entry for a specific worker PID (or overall).
+/// Return only the stage name. Earlier log files can contain sensitive details.
 pub fn last_stage_for_pid(path: &Path, pid: Option<u32>) -> Option<String> {
     let lines = read_tail_lines(path, 60);
     let pid_needle = pid.map(|p| format!("[pid={p}]"));
@@ -103,6 +103,15 @@ pub fn last_stage_for_pid(path: &Path, pid: Option<u32>) -> Option<String> {
         .find(|line| match pid_needle.as_deref() {
             Some(needle) => line.contains(needle),
             None => true,
+        })
+        .and_then(|line| {
+            let stage = line.split("] [").nth(2)?.split_once(']')?.0;
+            (!stage.is_empty()
+                && stage.len() <= 64
+                && stage
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_:.".contains(&b)))
+            .then(|| stage.to_owned())
         })
 }
 
@@ -114,7 +123,9 @@ pub fn describe_exit_code(code: Option<i32>) -> String {
     let unsigned = raw as u32;
     match unsigned {
         0xc000_0005 => "0xc0000005 (STATUS_ACCESS_VIOLATION)".to_string(),
-        0xc000_001d => "0xc000001d (STATUS_ILLEGAL_INSTRUCTION — unsupported CPU SIMD instruction)".to_string(),
+        0xc000_001d => {
+            "0xc000001d (STATUS_ILLEGAL_INSTRUCTION — unsupported CPU SIMD instruction)".to_string()
+        }
         0xc000_00fd => "0xc00000fd (STATUS_STACK_OVERFLOW)".to_string(),
         0xc000_0135 => "0xc0000135 (STATUS_DLL_NOT_FOUND)".to_string(),
         0xc000_007b => "0xc000007b (STATUS_INVALID_IMAGE_FORMAT)".to_string(),
@@ -133,7 +144,9 @@ mod tests {
     #[test]
     fn describes_windows_ntstatus_codes() {
         assert!(describe_exit_code(Some(0xc000_0005u32 as i32)).contains("STATUS_ACCESS_VIOLATION"));
-        assert!(describe_exit_code(Some(0xc000_001du32 as i32)).contains("STATUS_ILLEGAL_INSTRUCTION"));
+        assert!(
+            describe_exit_code(Some(0xc000_001du32 as i32)).contains("STATUS_ILLEGAL_INSTRUCTION")
+        );
         assert!(describe_exit_code(Some(0xc000_00fdu32 as i32)).contains("STATUS_STACK_OVERFLOW"));
         assert_eq!(describe_exit_code(Some(1)), "exit code 1");
         assert_eq!(describe_exit_code(None), "terminated by signal");
@@ -141,7 +154,8 @@ mod tests {
 
     #[test]
     fn writes_and_reads_tail_lines() {
-        let tmp = std::env::temp_dir().join(format!("docusage-log-test-{}.log", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("docusage-log-test-{}.log", std::process::id()));
         let _ = fs::remove_file(&tmp);
         init_log_path(tmp.clone());
         log_line("backend_init", "initializing llama.cpp");

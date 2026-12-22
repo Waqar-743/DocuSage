@@ -4,7 +4,7 @@
 //! Rust process (no external `llama-server.exe` binary download or sidecar
 //! process management), eliminating Windows `0xc0000005` Vulkan DLL crashes.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -20,7 +20,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaStateSeqFlags, SeqState};
 use llama_cpp_sys_2::{LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_DISABLED};
-use log::{error, info, warn};
+use log::{info, warn};
 use tokio_util::sync::CancellationToken;
 
 use crate::services::local_log;
@@ -152,23 +152,14 @@ pub struct LoadedModel {
 
 unsafe extern "C" fn forward_log(
     level: llama_cpp_sys_2::ggml_log_level,
-    text: *const c_char,
+    _text: *const c_char,
     _user_data: *mut c_void,
 ) {
-    if text.is_null() {
-        return;
-    }
-    let message = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    let message = message.trim_end();
-    if message.is_empty() {
-        return;
-    }
+    // Native diagnostics may quote the rendered template or input tokens.
     if level == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR {
-        error!("llama.cpp: {message}");
-        local_log::log_line("llama.cpp:error", message);
+        local_log::log_line("llama.cpp:error", "Native engine error");
     } else if level == llama_cpp_sys_2::GGML_LOG_LEVEL_WARN {
-        warn!("llama.cpp: {message}");
-        local_log::log_line("llama.cpp:warn", message);
+        local_log::log_line("llama.cpp:warn", "Native engine warning");
     }
 }
 
