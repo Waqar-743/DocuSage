@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { openExternalUrl } from '../../lib/api';
 import { highlightCodeLine, parseMarkdownBlocks } from '../../lib/markdown';
 import { THEMES, type ThemeTokens } from '../../lib/themes';
 import { useUiStore } from '../../stores/useUiStore';
 
 function renderInline(text: string, theme: ThemeTokens): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const regex = /(\[Source:[^\]]+\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|_[^_]+_)/g;
+  const regex = /(\[Source:[^\]]+\]|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|(?<!\w)_[^_]+_(?!\w))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -25,14 +26,31 @@ function renderInline(text: string, theme: ThemeTokens): React.ReactNode[] {
           {token.slice(1, -1)}
         </span>,
       );
+    } else if (token.startsWith('[')) {
+      const split = token.lastIndexOf('](');
+      const href = token.slice(split + 2, -1);
+      parts.push(
+        <a
+          key={key++}
+          href={href}
+          title={href}
+          onClick={(e) => {
+            e.preventDefault();
+            void openExternalUrl(href);
+          }}
+          className={`underline underline-offset-2 ${theme.accentText}`}
+        >
+          {token.slice(1, split)}
+        </a>,
+      );
     } else if (token.startsWith('`')) {
       parts.push(
         <code
           key={key++}
           className={`px-1.5 py-0.5 rounded font-mono text-[12px] ${
             theme.isDark
-              ? 'bg-white/10 text-emerald-300'
-              : 'bg-black/[0.07] text-emerald-800'
+              ? 'bg-white/10'
+              : 'bg-black/[0.06]'
           }`}
         >
           {token.slice(1, -1)}
@@ -76,9 +94,9 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   const lines = content.split('\n');
 
   return (
-    <div className="my-3 rounded-xl overflow-hidden border border-white/10 bg-[#0d1017] text-zinc-100 shadow-sm">
-      <div className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-zinc-900/90 border-b border-zinc-800">
-        <span className="font-mono uppercase tracking-wider text-zinc-400">{lang || 'code'}</span>
+    <div className="my-3 rounded-lg overflow-hidden border border-white/10 bg-[#141617] text-zinc-100">
+      <div className="flex items-center justify-between px-3 py-1.5 text-[11px] border-b border-white/10">
+        <span className="text-zinc-400">{lang || 'code'}</span>
         <button
           type="button"
           onClick={handleCopy}
@@ -100,7 +118,7 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
                     : tok.kind === 'string'
                     ? 'text-emerald-300'
                     : tok.kind === 'comment'
-                    ? 'text-zinc-500 italic'
+                    ? 'text-zinc-400 italic'
                     : tok.kind === 'number'
                     ? 'text-amber-300'
                     : 'text-zinc-100';
@@ -149,7 +167,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
             return (
               <blockquote
                 key={idx}
-                className={`border-l-2 border-emerald-500/60 pl-3 py-0.5 italic space-y-1 ${theme.textMuted}`}
+                className={`ds-passage border-l-2 pl-3 py-1 space-y-1 ${theme.marker}`}
               >
                 {block.lines.map((l, i) => (
                   <p key={i}>{renderInline(l, theme)}</p>
@@ -171,6 +189,33 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
                   <li key={i}>{renderInline(item, theme)}</li>
                 ))}
               </ol>
+            );
+          case 'table':
+            return (
+              <div key={idx} className={`overflow-x-auto rounded-lg border ${theme.border}`}>
+                <table className="w-full border-collapse text-[13px] text-left">
+                  <thead className={theme.subtleBg}>
+                    <tr>
+                      {block.header.map((cell, i) => (
+                        <th key={i} className="px-3 py-2 font-semibold align-bottom">
+                          {renderInline(cell, theme)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {block.rows.map((row, r) => (
+                      <tr key={r} className={`border-t ${theme.border}`}>
+                        {row.map((cell, i) => (
+                          <td key={i} className="px-3 py-2 align-top">
+                            {renderInline(cell, theme)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             );
           case 'hr':
             return <hr key={idx} className={`${theme.border} my-2`} />;
