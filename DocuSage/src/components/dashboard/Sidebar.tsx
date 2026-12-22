@@ -443,7 +443,7 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
           <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-px">
             {documents.length === 0 ? (
               <p className={`text-xs py-4 px-3 leading-relaxed ${theme.textMuted}`}>
-                Add PDFs, Word files, notes or code. They are read and indexed on this computer, and you can drop files anywhere in the window.
+                Add PDFs, notes, spreadsheets saved as CSV, or code. They are read and indexed on this computer, and you can drop files anywhere in the window.
               </p>
             ) : (
               documents.map((doc) => {

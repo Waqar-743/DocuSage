@@ -192,7 +192,7 @@ const EmptyState: React.FC<{
       >
         <FileUp className={`w-5 h-5 ${theme.accentText}`} />
         <span className="text-[13.5px] font-medium">Choose files</span>
-        <span className={`text-xs ${theme.textMuted}`}>or drop them anywhere in this window. PDF, Word, Markdown, code</span>
+        <span className={`text-xs ${theme.textMuted}`}>or drop them anywhere in this window. PDF, Markdown, text, code</span>
       </button>
     );
   }
