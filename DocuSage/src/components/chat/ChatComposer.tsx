@@ -66,12 +66,14 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
 
   const canSend = draft.trim().length > 0;
   const attachedCount = activeChat.attachedDocPaths.length;
-  const routeText = route.onDevice
-    ? 'Runs on this computer. Nothing is sent online.'
-    : attachedCount > 0
-      ? `Sends your question and text from attached files to ${route.destination}`
-      : `Sends your question to ${route.destination}`;
-  const RouteIcon = route.onDevice ? Laptop : Cloud;
+  const routeText = route.blocked
+    ? 'Offline-only mode is on. Choose an offline model to ask questions.'
+    : route.onDevice
+      ? 'Runs on this computer. Nothing is sent online.'
+      : attachedCount > 0
+        ? `Uses ${route.destination}. You check the question and file text before they are sent.`
+        : `Uses ${route.destination}. You check the question before it is sent.`;
+  const RouteIcon = route.onDevice || route.blocked ? Laptop : Cloud;
 
   return (
     <div className={compact ? 'px-2.5 pb-2.5 pt-1' : 'px-4 sm:px-6 pb-4 pt-2'}>
@@ -178,7 +180,7 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
         </div>
         <p
           className={`flex items-center gap-1.5 mt-1.5 px-1 text-[11.5px] ${compact ? 'truncate' : ''} ${
-            route.onDevice ? theme.textMuted : theme.isDark ? 'text-amber-400' : 'text-amber-700'
+            route.onDevice && !route.blocked ? theme.textMuted : theme.isDark ? 'text-amber-400' : 'text-amber-700'
           }`}
           title={routeText}
         >

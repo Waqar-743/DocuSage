@@ -1,4 +1,5 @@
 import { isMajorCloudKind } from '../lib/catalog';
+import { useDocumentStore } from '../stores/useDocumentStore';
 import { useProviderStore } from '../stores/useProviderStore';
 
 const LOOPBACK = /^(https?:\/\/)?(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i;
@@ -10,6 +11,8 @@ export type AnswerRoute = {
   destination: string;
   /** A model is selected and usable without further setup. */
   ready: boolean;
+  /** Offline-only mode is on and the selected service is not the built-in model. */
+  blocked: boolean;
 };
 
 /** Describes where the next message will be answered, so the UI can say it plainly. */
@@ -20,12 +23,14 @@ export function useAnswerRoute(): AnswerRoute {
   const connectedModel = useProviderStore((s) => s.connectedModel);
   const downloadedModels = useProviderStore((s) => s.downloadedModels);
 
+  const offlineOnly = useDocumentStore((s) => s.networkMode === 'strictOffline');
   const active = providers.find((p) => p.id === activeProviderId);
   if (!active || active.provider === 'local') {
     const hasChatModel = downloadedModels.some((m) => !/embed|bge-/i.test(m.filename));
     return {
       onDevice: true,
       destination: 'this computer',
+      blocked: false,
       ready: Boolean((runtimeStatus.running && (connectedModel || runtimeStatus.loadedModel)) || hasChatModel),
     };
   }
@@ -35,6 +40,7 @@ export function useAnswerRoute(): AnswerRoute {
   return {
     onDevice: loopback,
     destination: loopback ? 'this computer' : active.name,
-    ready: Boolean(active.enabled && (active.apiKeySet || !isMajorCloudKind(active.provider))),
+    blocked: offlineOnly,
+    ready: Boolean(!offlineOnly && active.enabled && (active.apiKeySet || !isMajorCloudKind(active.provider))),
   };
 }
