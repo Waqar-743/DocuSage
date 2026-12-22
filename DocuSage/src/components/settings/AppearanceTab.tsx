@@ -13,20 +13,14 @@ export const AppearanceTab: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
-      <div>
-        <h3 className="text-sm font-semibold">Appearance &amp; Themes</h3>
-        <p className={`mt-0.5 ${theme.textMuted}`}>
-          Switch themes instantly across the entire app — every theme uses a solid, high-contrast palette tuned for comfortable reading.
-        </p>
-      </div>
 
       {/* Whole-App Transparency / Opacity Control */}
       <div className={`rounded-xl border p-3.5 space-y-2.5 ${theme.surfaceBg} ${theme.border}`}>
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
-            <div className="font-semibold text-[13px]">Window Transparency</div>
-            <p className={`text-[11px] mt-0.5 ${theme.textMuted}`}>
-              Adjust opacity anytime with <kbd className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${theme.badgeBg}`}>Shift + -</kbd> (more transparent) or <kbd className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${theme.badgeBg}`}>Shift + +</kbd> (less transparent). While typing, use <kbd className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${theme.badgeBg}`}>Ctrl + Shift + +/-</kbd>.
+            <div className="font-medium text-[13px]">Window transparency</div>
+            <p className={`text-xs mt-0.5 ${theme.textMuted}`}>
+              Lets you see what is behind DocuSage. <kbd className="ds-kbd">Shift</kbd> <kbd className="ds-kbd">-</kbd> and <kbd className="ds-kbd">Shift</kbd> <kbd className="ds-kbd">+</kbd> change it at any time.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

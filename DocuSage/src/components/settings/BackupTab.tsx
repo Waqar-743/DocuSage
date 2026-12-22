@@ -39,12 +39,6 @@ export const BackupTab: React.FC = () => {
 
   return (
     <div className="space-y-4 text-xs">
-      <div>
-        <h3 className="text-sm font-semibold">Export & Backup</h3>
-        <p className={theme.textMuted}>
-          All conversations, folders, and branches are stored locally. Export portable JSON backups or Markdown transcripts anytime.
-        </p>
-      </div>
 
       <div className={`rounded-xl border p-4 space-y-3 ${theme.surfaceBg} ${theme.border}`}>
         <div className="font-medium">Full Workspace Backup ({chats.length} chats)</div>

@@ -271,21 +271,13 @@ export const ProvidersTab: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold">AI Provider API Configuration</h3>
-          <p className={`mt-0.5 ${theme.textMuted}`}>
-            Configure and verify API keys independently for Anthropic, OpenAI, and Google Gemini. Keys are stored masked in your OS Keyring and never logged.
-          </p>
-        </div>
-      </div>
 
       <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] ${theme.surfaceBg} ${theme.border}`}>
         <ShieldCheck className={`w-4 h-4 shrink-0 ${secureStorageAvailable ? theme.accentText : 'text-amber-400'}`} />
         <span>
           {secureStorageAvailable
-            ? 'OS Keyring secure storage is active. Saved keys remain masked and are never written to JSON files or logs.'
-            : 'OS Keyring probe unavailable in this preview environment.'}
+            ? 'Keys are kept in the Windows credential store. They are never written to settings files or logs.'
+            : 'The Windows credential store could not be reached, so keys cannot be saved right now.'}
         </span>
       </div>
 
@@ -472,7 +464,7 @@ export const ProvidersTab: React.FC = () => {
       <div className={`pt-4 border-t space-y-3 ${theme.border}`}>
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h4 className="text-[13px] font-semibold">Local &amp; Custom Providers</h4>
+            <h4 className="text-[13px] font-semibold">Ollama, LM Studio and custom services</h4>
             <p className={`text-[11px] ${theme.textMuted}`}>
               Offline models, Ollama, LM Studio, OpenRouter, or any OpenAI-compatible endpoint.
             </p>
@@ -513,7 +505,7 @@ export const ProvidersTab: React.FC = () => {
                     </div>
                     <div className={`text-[11px] mt-0.5 truncate ${theme.textMuted}`}>
                       {p.provider === 'local'
-                        ? 'Built-in isolated llama.cpp engine (100% offline GGUF)'
+                        ? 'Runs on this computer, fully offline'
                         : `${p.model ?? 'No model'} · ${p.baseUrl ?? ''}`}
                     </div>
                   </div>
