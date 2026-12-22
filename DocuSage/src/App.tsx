@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import * as api from './lib/api';
 import { THEMES } from './lib/themes';
+import { indexAndAttach } from './hooks/useAttachFiles';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ToastStack } from './components/common/ToastStack';
 import { UpdateNotifier } from './components/common/UpdateNotifier';
@@ -48,12 +49,10 @@ export default function App() {
   const restartLocalEngine = useProviderStore((s) => s.restartLocalEngine);
 
   const hydrateDocuments = useDocumentStore((s) => s.hydrateDocuments);
-  const ingestFile = useDocumentStore((s) => s.ingestFile);
 
   const handleStreamToken = useChatStore((s) => s.handleStreamToken);
   const handleStreamContext = useChatStore((s) => s.handleStreamContext);
   const createChat = useChatStore((s) => s.createChat);
-  const attachDocToChat = useChatStore((s) => s.attachDocToChat);
   const appendQuoteToActiveDraft = useChatStore((s) => s.appendQuoteToActiveDraft);
 
   const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
@@ -74,7 +73,8 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = themeKey;
     document.documentElement.style.colorScheme = theme.isDark ? 'dark' : 'light';
-  }, [themeKey, theme.isDark]);
+    document.documentElement.style.setProperty('--ds-accent', theme.swatch[2]);
+  }, [themeKey, theme.isDark, theme.swatch]);
 
   // Initial backend hydration
   useEffect(() => {
@@ -119,11 +119,7 @@ export default function App() {
           setDraggingFiles(false);
           const paths = e.payload?.paths ?? [];
           if (paths.length === 0) return;
-          const activeChatId = useChatStore.getState().getActiveChat().id;
-          for (const p of paths) {
-            const doc = await ingestFile(p);
-            if (doc) attachDocToChat(activeChatId, doc.path);
-          }
+          await indexAndAttach(paths, useChatStore.getState().getActiveChat().id);
         }),
       ];
 
@@ -141,10 +137,8 @@ export default function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, [
-    attachDocToChat,
     handleStreamContext,
     handleStreamToken,
-    ingestFile,
     openSettings,
     pushToast,
     restartLocalEngine,
@@ -176,7 +170,7 @@ export default function App() {
           e.preventDefault();
           const next = adjustAppOpacity(isIncreaseOpacity ? 0.1 : -0.1);
           const pct = Math.round(next * 100);
-          pushToast('info', `Window opacity: ${pct}% (Shift + / Shift -)`, {
+          pushToast('info', `Window opacity ${pct}%`, {
             dedupeKey: 'app-opacity',
             durationMs: 1800,
           });
@@ -205,7 +199,7 @@ export default function App() {
               appendQuoteToActiveDraft(text);
               setFocusSignal((n) => n + 1);
             } else {
-              pushToast('info', 'Clipboard is empty.');
+              pushToast('info', 'The clipboard has no text to paste.');
             }
           })
           .catch((err) => pushToast('error', String(err)));

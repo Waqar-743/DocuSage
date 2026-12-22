@@ -38,6 +38,10 @@ type UiState = {
   shortcutsOpen: boolean;
   compareOpen: boolean;
   ragDebugOpen: boolean;
+  /** Answer whose sources are shown in the Sources panel (null: the latest answer in the chat). */
+  sourcesRequestId: string | null;
+  /** Passage to scroll to and highlight in the Sources panel. */
+  sourcesFocusIndex: number | null;
   isDraggingFiles: boolean;
   toasts: ToastItem[];
 
@@ -62,6 +66,7 @@ type UiState = {
   setShortcutsOpen: (open: boolean) => void;
   setCompareOpen: (open: boolean) => void;
   setRagDebugOpen: (open: boolean) => void;
+  openSources: (requestId: string | null, index?: number | null) => void;
   setDraggingFiles: (dragging: boolean) => void;
   pushToast: (kind: ToastItem['kind'], message: string, opts?: PushToastOptions) => void;
   dismissToast: (id: string) => void;
@@ -102,6 +107,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   shortcutsOpen: false,
   compareOpen: false,
   ragDebugOpen: false,
+  sourcesRequestId: null,
+  sourcesFocusIndex: null,
   isDraggingFiles: false,
   toasts: [],
 
@@ -139,7 +146,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setWindowMode: async (mode, syncBackend = true) => {
-    set({ windowMode: mode });
+    set((s) => ({ windowMode: mode, assistantSettings: { ...s.assistantSettings, windowMode: mode } }));
     if (syncBackend) {
       try {
         await api.setAssistantWindowMode(mode);
@@ -168,19 +175,20 @@ export const useUiStore = create<UiState>((set, get) => ({
     try {
       const actual = await api.setAutostartEnabled(enabled);
       set({ autostartEnabled: actual });
-      get().pushToast('success', actual ? 'Autostart enabled (--hidden).' : 'Autostart disabled.');
+      get().pushToast('success', actual ? 'DocuSage will start when you sign in.' : 'DocuSage will no longer start when you sign in.');
     } catch (err) {
-      get().pushToast('error', `Autostart error: ${String(err)}`);
+      get().pushToast('error', `Couldn't change the start-up setting: ${String(err)}`);
     }
   },
 
   saveAssistantSettings: async (settings) => {
     try {
-      const saved = await api.saveAssistantSettings(settings);
-      set({ assistantSettings: saved, windowMode: saved.windowMode });
-      get().pushToast('success', 'Shortcut & window settings saved.');
+      // The window mode belongs to the live window, never to a settings draft.
+      const saved = await api.saveAssistantSettings({ ...settings, windowMode: get().windowMode });
+      set({ assistantSettings: saved });
+      get().pushToast('success', 'Settings saved.', { dedupeKey: 'assistant-settings-saved' });
     } catch (err) {
-      get().pushToast('error', `Failed to save settings: ${String(err)}`);
+      get().pushToast('error', `Couldn't save settings: ${String(err)}`);
     }
   },
 
@@ -228,7 +236,10 @@ export const useUiStore = create<UiState>((set, get) => ({
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setCompareOpen: (compareOpen) => set({ compareOpen }),
-  setRagDebugOpen: (ragDebugOpen) => set({ ragDebugOpen }),
+  setRagDebugOpen: (ragDebugOpen) =>
+    set(ragDebugOpen ? { ragDebugOpen } : { ragDebugOpen, sourcesRequestId: null, sourcesFocusIndex: null }),
+  openSources: (sourcesRequestId, index = null) =>
+    set({ ragDebugOpen: true, sourcesRequestId, sourcesFocusIndex: index }),
   setDraggingFiles: (isDraggingFiles) => set({ isDraggingFiles }),
 
   pushToast: (kind, message, opts) => {
