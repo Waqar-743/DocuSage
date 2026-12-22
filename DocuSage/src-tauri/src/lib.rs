@@ -211,6 +211,7 @@ pub fn run() {
             commands::chat_cloud_rag,
             commands::stop_chat,
             commands::get_allowed_extensions,
+            commands::search_passages,commands::read_evidence,
             commands::ingest_document,
             commands::delete_document,
             commands::list_indexed_documents,

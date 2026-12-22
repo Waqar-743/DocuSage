@@ -81,7 +81,7 @@ impl RagConfig {
 pub struct AppState {
     pub plans: Mutex<HashMap<String, crate::commands::Pending>>,
     pub imports: tokio::sync::Mutex<()>,
-    pub grants: Mutex<std::collections::HashSet<String>>,
+
     pub offline: std::sync::atomic::AtomicBool,
     /// Resolved directory that contains user GGUF model files.
     pub model_path: RwLock<PathBuf>,
@@ -117,7 +117,7 @@ impl AppState {
         Self {
             plans: Mutex::default(),
             imports: tokio::sync::Mutex::new(()),
-            grants: Mutex::default(),
+
             offline: false.into(),
             model_path: RwLock::new(model_path),
             connected_model_file: RwLock::new(None),

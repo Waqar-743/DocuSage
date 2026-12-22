@@ -9,14 +9,12 @@ use tauri::{Emitter, Manager};
 use crate::providers::{api_key_for, resolve_provider, AiProviderKind};
 use crate::services::ai_client::{stream_chat_completion, ChatMessage};
 use crate::services::context_engine::{prepare_context, resolve_vector_db_path, ContextTelemetry};
-use crate::services::document_pipeline::{
-    canonical_source, chunk_text_tokens, estimate_tokens, read_document_text_cached,
-    ALLOWED_EXTENSIONS,
-};
+use crate::services::document_pipeline::{canonical_source, ALLOWED_EXTENSIONS};
+use crate::services::index_jobs::{Evidence, Publication};
 use crate::services::local_runtime::{
     read_persisted_local_state, write_persisted_local_state, LocalRuntimeStatus,
 };
-use crate::services::vector_store::{ChunkInput, IndexedDocument, VectorStore};
+use crate::services::vector_store::{IndexedDocument, VectorStore};
 use crate::state::{AppState, RagConfig};
 
 #[derive(Serialize, Clone)]
@@ -62,6 +60,9 @@ pub struct LocalModelTestResult {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestResult {
+    pub id: String,
+    pub revision_id: String,
+    pub partial_pages: Vec<u32>,
     pub file_name: String,
     pub chunk_count: usize,
     pub char_count: usize,
@@ -437,72 +438,86 @@ pub async fn ingest_document(
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<IngestResult, String> {
-    let (canonical, text_arc) = read_document_text_cached(&state.doc_cache, &file_path).await?;
-    let trimmed_len = text_arc.trim().len();
-    if trimmed_len == 0 {
-        return Err(format!(
-            "Extraction failed: 0 readable characters found in {}. If this is a scanned PDF, run OCR first.",
-            canonical.display()
-        ));
-    }
-
-    let char_count = text_arc.chars().count();
-    let source_path = canonical.to_string_lossy().into_owned();
-    let file_name = canonical
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| source_path.clone());
-
-    let rag_cfg = state
-        .rag_config
-        .read()
-        .map_err(|e| format!("rag_config lock: {e}"))?
-        .clone();
-
-    let text_for_chunking = text_arc.clone();
-    let (chunk_size, chunk_overlap) = (rag_cfg.chunk_size, rag_cfg.chunk_overlap);
-    let raw_chunks = tokio::task::spawn_blocking(move || {
-        chunk_text_tokens(&text_for_chunking, chunk_size, chunk_overlap)
-    })
-    .await
-    .map_err(|e| format!("Chunking task failed: {e}"))?;
-
-    if raw_chunks.is_empty() {
-        return Err("Chunking produced zero chunks.".into());
-    }
-
-    let chunk_inputs: Vec<ChunkInput> = raw_chunks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, content)| {
-            let token_count = estimate_tokens(&content).max(1);
-            ChunkInput {
-                content,
-                chunk_index: idx,
-                token_count,
-                embedding: None,
-            }
-        })
-        .collect();
-    let chunk_count = chunk_inputs.len();
-
+    use tauri_plugin_fs::FsExt;
+    let _writer = state.imports.lock().await;
     let store = vector_store_for(&app)?;
-    let src_clone = source_path.clone();
-    let name_clone = file_name.clone();
-    tokio::task::spawn_blocking(move || {
-        store.upsert_document(&src_clone, &name_clone, char_count, None, &chunk_inputs)
+    let picked = app.fs_scope().is_allowed(&file_path);
+    let cfg = state.rag_config.read().unwrap().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let docs = store.list_documents()?;
+        if !picked
+            && !docs
+                .iter()
+                .any(|d| d.path == file_path && d.revision_id.is_some())
+        {
+            return Err(
+                "SourceUnavailable: choose this file again in the native picker".to_string(),
+            );
+        }
+        let source_path = canonical_source(&file_path);
+        if !picked && source_path != file_path {
+            return Err("Choose the redirected file again".into());
+        }
+        let file_name = std::path::Path::new(&source_path)
+            .file_name()
+            .ok_or("Missing filename")?
+            .to_string_lossy()
+            .into_owned();
+        let data = Publication::extract(&source_path, &cfg)?;
+        if crate::services::index_jobs::digest(&source_path)? != data.digest {
+            return Err("File changed during import. Retry.".into());
+        }
+        let id = if let Some(existing) = docs
+            .iter()
+            .find(|d| d.path == source_path && d.revision_id.as_ref() == Some(&data.revision))
+        {
+            existing.id.clone()
+        } else {
+            store.publish(&source_path, &file_name, &data)?
+        };
+        Ok(IngestResult {
+            id,
+            revision_id: data.revision,
+            partial_pages: data.partial,
+            file_name,
+            chunk_count: data.chunks.len(),
+            char_count: data.chars,
+            source_path,
+            has_embeddings: false,
+            embedding_model: None,
+        })
     })
     .await
-    .map_err(|e| format!("Database write task failed: {e}"))??;
+    .map_err(|e| e.to_string())??;
+    state.invalidate_plans();
+    Ok(result)
+}
 
-    Ok(IngestResult {
-        file_name,
-        chunk_count,
-        char_count,
-        source_path,
-        has_embeddings: false,
-        embedding_model: None,
-    })
+#[tauri::command]
+pub async fn search_passages(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    scope: Vec<String>,
+    query: String,
+    limit: usize,
+    request_id: String,
+) -> Result<Vec<Evidence>, String> {
+    let request = state.register_request(&request_id)?;
+    let store = vector_store_for(&app)?;
+    let task = tokio::task::spawn_blocking(move || {
+        let docs = store.resolve(&scope, false)?;
+        store
+            .passages(&docs, &query, limit, usize::MAX, false)
+            .map(|rows| rows.into_iter().map(|row| row.evidence).collect())
+    });
+    tokio::select! {result=task=>result.map_err(|e|e.to_string())?,_=request.token.cancelled()=>Err("Cancelled".into())}
+}
+#[tauri::command]
+pub async fn read_evidence(app: tauri::AppHandle, id: String) -> Result<Evidence, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.evidence(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -511,7 +526,9 @@ pub async fn delete_document(
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<(), String> {
-    let canonical = canonical_source(&file_path);
+    let _writer = state.imports.lock().await;
+    state.invalidate_plans();
+    let canonical = file_path;
     state.doc_cache.invalidate(std::path::Path::new(&canonical));
     let store = vector_store_for(&app)?;
     tokio::task::spawn_blocking(move || store.delete_document(&canonical))

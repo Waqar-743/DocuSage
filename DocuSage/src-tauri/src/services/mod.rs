@@ -11,3 +11,5 @@ pub mod local_template;
 pub mod local_worker;
 pub mod sse;
 pub mod vector_store;
+pub mod index_jobs;
+pub mod workspace;

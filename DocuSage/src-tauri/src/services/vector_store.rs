@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::index_jobs::Publication;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,6 +18,8 @@ const RRF_K: f32 = 60.0;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedDocument {
+    pub revision_id: Option<String>,
+    pub partial_pages: Vec<u32>,
     pub id: String,
     pub path: String,
     pub name: String,
@@ -63,6 +66,7 @@ pub struct HybridSearchResult {
     pub used_fts: bool,
 }
 
+#[derive(Clone)]
 pub struct VectorStore {
     db_path: PathBuf,
 }
@@ -180,7 +184,8 @@ impl VectorStore {
         &self.db_path
     }
 
-    fn open(&self) -> Result<Connection, String> {
+    pub(super) fn open(&self) -> Result<Connection, String> {
+        super::workspace::initialize(&self.db_path)?;
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create vector store directory: {e}"))?;
@@ -225,6 +230,13 @@ impl VectorStore {
                 FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS revisions(
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                revision TEXT NOT NULL,digest TEXT NOT NULL,partial TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS spans(
+                id TEXT PRIMARY KEY,chunk_id INTEGER UNIQUE REFERENCES chunks(id) ON DELETE CASCADE,
+                page INTEGER, first_line INTEGER,last_line INTEGER,start_byte INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS chunk_position ON chunks(document_id,chunk_index);
             CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_source_path ON chunks(source_path);
             CREATE INDEX IF NOT EXISTS idx_chunks_embedding_model ON chunks(embedding_model);
@@ -266,6 +278,27 @@ impl VectorStore {
         char_count: usize,
         embedding_model: Option<&str>,
         chunks: &[ChunkInput],
+    ) -> Result<String, String> {
+        self.replace(
+            source_path,
+            document_name,
+            char_count,
+            embedding_model,
+            chunks,
+            None,
+        )
+    }
+    pub fn publish(&self, path: &str, name: &str, data: &Publication) -> Result<String, String> {
+        self.replace(path, name, data.chars, None, &data.chunks, Some(data))
+    }
+    fn replace(
+        &self,
+        source_path: &str,
+        document_name: &str,
+        char_count: usize,
+        embedding_model: Option<&str>,
+        chunks: &[ChunkInput],
+        data: Option<&Publication>,
     ) -> Result<String, String> {
         let mut conn = self.open()?;
         let now = unix_now();
@@ -343,6 +376,33 @@ impl VectorStore {
             }
         }
 
+        tx.execute("DELETE FROM revisions WHERE document_id=?1", [&doc_id])
+            .map_err(|e| e.to_string())?;
+        if let Some(data) = data {
+            tx.execute(
+                "INSERT INTO revisions VALUES(?1,?2,?3,?4)",
+                params![
+                    doc_id,
+                    data.revision,
+                    data.digest,
+                    serde_json::to_string(&data.partial).unwrap()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stmt=tx.prepare("INSERT INTO spans SELECT ?1,id,?2,?3,?4,?5 FROM chunks WHERE document_id=?6 AND chunk_index=?7").map_err(|e|e.to_string())?;
+            for (i, span) in data.spans.iter().enumerate() {
+                stmt.execute(params![
+                    format!("{}:{}:{}", doc_id, data.revision, i),
+                    span.page,
+                    span.first,
+                    span.last,
+                    span.start,
+                    doc_id,
+                    i
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
         tx.commit()
             .map_err(|e| format!("Failed to commit document upsert: {e}"))?;
         Ok(doc_id)
@@ -359,7 +419,7 @@ impl VectorStore {
     }
 
     pub fn list_documents(&self) -> Result<Vec<IndexedDocument>, String> {
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(Vec::new());
         }
         let conn = self.open()?;
@@ -367,8 +427,8 @@ impl VectorStore {
             .prepare(
                 "SELECT d.id, d.source_path, d.document_name, d.chunk_count, d.char_count,
                         d.embedding_model, d.updated_at,
-                        EXISTS(SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding IS NOT NULL)
-                 FROM documents d
+                        EXISTS(SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding IS NOT NULL), r.revision,r.partial
+                 FROM documents d LEFT JOIN revisions r ON r.document_id=d.id
                  ORDER BY d.updated_at DESC, d.document_name ASC",
             )
             .map_err(|e| format!("Failed to prepare list_documents: {e}"))?;
@@ -376,6 +436,11 @@ impl VectorStore {
         let rows = stmt
             .query_map([], |row| {
                 Ok(IndexedDocument {
+                    revision_id: row.get(8)?,
+                    partial_pages: serde_json::from_str(
+                        &row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    )
+                    .unwrap_or_default(),
                     id: row.get(0)?,
                     path: row.get(1)?,
                     name: row.get(2)?,
@@ -396,7 +461,7 @@ impl VectorStore {
     }
 
     pub fn has_document(&self, source_path: &str) -> Result<bool, String> {
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(false);
         }
         let conn = self.open()?;
@@ -430,7 +495,7 @@ impl VectorStore {
                 used_fts: false,
             });
         }
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(HybridSearchResult {
                 chunks: Vec::new(),
                 used_vectors: false,
