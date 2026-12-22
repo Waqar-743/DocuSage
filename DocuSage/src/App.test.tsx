@@ -302,6 +302,8 @@ test('an online request is shown in full and only sent after approval', async ()
 
   const dialog = await screen.findByRole('dialog', { name: 'Review before sending' });
   expect(dialog.textContent).toContain('api.example.com');
+  act(() => useUiStore.getState().pushToast('info', 'Covering notice'));
+  expect(screen.queryByText('Covering notice')).toBeNull();
   expect(dialog.textContent).toContain('the secret passage');
   expect(dialog.textContent).toContain('whole text of at least one file');
   expect(document.activeElement?.tagName).toBe('H2');

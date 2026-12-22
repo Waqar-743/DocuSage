@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { useChatStore } from '../../stores/useChatStore';
 import { useUiStore } from '../../stores/useUiStore';
 import { useTheme } from './ui';
 
@@ -8,7 +9,10 @@ export const ToastStack: React.FC = () => {
   const toasts = useUiStore((s) => s.toasts);
   const dismiss = useUiStore((s) => s.dismissToast);
 
-  if (toasts.length === 0) return null;
+  // Never cover what is about to be sent, or where to.
+  const reviewing = useChatStore((s) => s.pendingPlans.length > 0);
+
+  if (toasts.length === 0 || reviewing) return null;
 
   return (
     <div className="fixed top-14 left-1/2 -translate-x-1/2 z-[60] flex flex-col gap-2 w-[min(360px,calc(100vw-2rem))] pointer-events-none">
