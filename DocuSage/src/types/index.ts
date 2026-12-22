@@ -364,8 +364,20 @@ export type Evidence = {
   method: 'keyword' | 'ocr';
 };
 export type SourceSet = {id: string; name: string; documentIds: string[]};
+export type ReadingWindow = {
+  focus:Evidence;
+  before:Evidence|null;
+  after:Evidence|null;
+  snapshot:boolean;
+  updatedAt:number;
+};
 
 export type DocumentComparison = {
+  rows?: {leftId:string|null; rightId:string|null}[];
+  leftDocumentId?:string;
+  rightDocumentId?:string;
+  leftPartialPages?:number[];
+  rightPartialPages?:number[];
   question: string;
   left: Evidence[];
   right: Evidence[];

@@ -680,6 +680,18 @@ pub async fn search_passages(
     tokio::select! {result=task=>result.map_err(|e|e.to_string())?,_=request.token.cancelled()=>Err("Cancelled".into())}
 }
 #[tauri::command]
+pub async fn read_evidence_context(
+    app: tauri::AppHandle,
+    id: String,
+    snapshot: bool,
+) -> Result<crate::services::workspace::ReadingWindow, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.reading_window(&id, snapshot))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn read_evidence(app: tauri::AppHandle, id: String) -> Result<Evidence, String> {
     let store = vector_store_for(&app)?;
     tokio::task::spawn_blocking(move || store.evidence(&id))
@@ -1857,11 +1869,15 @@ pub fn open_external(
 #[tauri::command]
 pub async fn compare_documents(
     app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request_id: Option<String>,
     left_id: String,
     right_id: String,
     question: String,
 ) -> Result<crate::services::compare_documents::DocumentComparison, String> {
-    let db = vector_store_for(&app)?;
+    let id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let request = state.register_request(&id)?;
+    let db = vector_store_for(&app)?.cancellable(request.token.clone());
     tokio::task::spawn_blocking(move || {
         crate::services::compare_documents::compare(&db, left_id, right_id, question)
     })

@@ -642,24 +642,56 @@ export async function readEvidence(id: string): Promise<Evidence> {
   if (isTauri()) return invoke('read_evidence', {id});
   const hit = Array.from(previewHits.values()).find(h => h.id === id);
   if (!hit) throw Error('SourceUnavailable');
-  return hit;
+  return structuredClone(hit);
 }
 
-export async function compareDocuments(leftId:string, rightId:string, question:string): Promise<DocumentComparison> {
+export async function readEvidenceContext(id:string,snapshot=false):Promise<import('../types').ReadingWindow> {
+  if (isTauri()) return invoke('read_evidence_context',{id,snapshot});
+  const focus=await readEvidence(id);
+  const doc=[...previewDocs.values()].find(d=>d.id===focus.documentId && d.revisionId===focus.revisionId);
+  if (!doc) throw Error('SourceUnavailable');
+  return {focus,before:null,after:null,snapshot,updatedAt:doc.updatedAt};
+}
+
+export async function compareDocuments(leftId:string, rightId:string, question:string, requestId:string=crypto.randomUUID()): Promise<DocumentComparison> {
   if (leftId === rightId || !question.trim()) throw Error('Choose two different documents and a question');
-  if (isTauri()) return invoke('compare_documents', {leftId,rightId,question});
-  const [left, right] = await Promise.all([leftId, rightId].map(id => searchPassages([id],question,5,crypto.randomUUID())));
-  return {left,right,question, leftRevision:previewHits.get(leftId)?.revisionId, rightRevision:previewHits.get(rightId)?.revisionId,
-    leftName:previewHits.get(leftId)?.documentName, rightName:previewHits.get(rightId)?.documentName};
+  if (isTauri()) return invoke('compare_documents', {leftId,rightId,question,requestId});
+  const a = previewHits.get(leftId);
+  const b = previewHits.get(rightId);
+  if (!a || !b) throw Error('SourceUnavailable');
+  await previewWait(requestId,100);
+  if (previewHits.get(leftId) !== a || previewHits.get(rightId) !== b) throw Error('SourceUnavailable: revision changed');
+  const terms = question.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  const hits = (hit:Evidence) => terms.some(t=>hit.text.toLowerCase().includes(t)) ? [structuredClone(hit)] : [];
+  const left=hits(a), right=hits(b);
+  const partial = (id:string) => [...previewDocs.values()].find(d=>d.id===id)?.partialPages ?? [];
+  return {left,right,question,leftDocumentId:leftId,rightDocumentId:rightId,
+    leftPartialPages:partial(leftId),rightPartialPages:partial(rightId),
+    rows:left.length || right.length ? [{leftId:left[0]?.id ?? null,rightId:right[0]?.id ?? null}] : [],
+    leftRevision:a.revisionId, rightRevision:b.revisionId,leftName:a.documentName,rightName:b.documentName};
 }
 
 export function comparisonMarkdown(data:DocumentComparison, includeQuotes=false): string {
-  const escape = (s:string) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\|/g,'&#124;').replace(/[\r\n]+/g,' ');
-  const excerpts = (hits:Evidence[]) => hits.length ? hits.map(h => escape(h.documentName) + ' (' +
-    (h.page ? 'page ' + h.page : 'lines ' + h.lineRange?.join('-')) + ', ' + h.revisionId + ')' +
-    (includeQuotes ? ' “' + escape(h.text) + '”' : '')).join('<br>') : 'Not found in searched passages';
-  return ['### ' + escape(data.question),'','| ' + escape(data.leftName ?? 'Left') + ' | ' + escape(data.rightName ?? 'Right') + ' |',
-    '| --- | --- |','| ' + excerpts(data.left) + ' | ' + excerpts(data.right) + ' |'].join('\n');
+  const escape = (s:string) => s.replace(/[&<>|\[\]\\`*_!]/g,c=>'&#'+c.charCodeAt(0)+';').replace(/[\r\n]+/g,' ');
+  const rows = data.rows?.length ? data.rows : Array.from({length:Math.max(1,data.left.length,data.right.length)},(_,i)=>({
+    leftId:data.left[i]?.id ?? null,rightId:data.right[i]?.id ?? null,
+  }));
+  function cell(side:'left'|'right', id:string|null) {
+    const hits = data[side];
+    if (!id) return hits.length ? 'No paired passage' : 'Not found in searched passages';
+    const hit = hits.find(h=>h.id===id);
+    const revision = side==='left' ? data.leftRevision : data.rightRevision;
+    const documentId = side==='left' ? data.leftDocumentId : data.rightDocumentId;
+    if (!hit || (revision && hit.revisionId!==revision) || (documentId && hit.documentId!==documentId))
+      throw Error('Comparison source does not match the pinned revision');
+    const location = hit.page ? 'page '+hit.page : 'lines '+(hit.lineRange?.join('-') ?? 'unknown');
+    return escape(hit.documentName)+' ('+location+', '+escape(hit.revisionId)+')'+(includeQuotes ? ' “'+escape(hit.text)+'”' : '');
+  }
+  const heading = (name:string, revision?:string, partial?:number[]) => escape(name) +
+    (revision ? ' ('+escape(revision)+')' : '') + (partial?.length ? ' · Check pages '+partial.join(', ') : '');
+  return ['### '+escape(data.question),'','| '+heading(data.leftName ?? 'Left',data.leftRevision,data.leftPartialPages)+
+    ' | '+heading(data.rightName ?? 'Right',data.rightRevision,data.rightPartialPages)+' |','| --- | --- |',
+    ...rows.map(row=>'| '+cell('left',row.leftId)+' | '+cell('right',row.rightId)+' |')].join('\n');
 }
 
 import type { PersistedV2State } from './migration';

@@ -95,6 +95,7 @@ type ChatState = {
   // Export / Import Backup
   exportBackupJson: (options?: { paths?: boolean; excerpts?: boolean }) => string;
   purgeEvidence: (documentId:string) => void;
+  retainedEvidence: (id:string) => import('../types').Evidence|null;
   importBackupJson: (raw: string) => boolean;
   exportChatMarkdown: (chatId: string) => string;
   resetFromStorage: () => void;
@@ -856,6 +857,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  retainedEvidence: id => {
+    for (const message of get().getActiveBranch().messages) {
+      const cited=message.telemetry?.citations.find(c=>c.cited && c.evidence?.id===id)?.evidence;
+      if (cited) return structuredClone(cited);
+      const pair=message.comparison;
+      const saved=pair && [...pair.left,...pair.right].find(e=>e.id===id);
+      if (saved) return structuredClone(saved);
+    }
+    return null;
+  },
   purgeEvidence: documentId => {
     const path = useDocumentStore.getState().documents.find(d=>d.id===documentId)?.path;
     set(s => ({chats:s.chats.map(c => ({...c, branches:c.branches.map(b => ({...b,
@@ -864,7 +875,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (m.telemetry) next.telemetry = {...m.telemetry, scope:m.telemetry.scope?.filter(d=>d.documentId!==documentId),
           citations:m.telemetry.citations.filter(hit =>
           hit.evidence?.documentId !== documentId && (!path || hit.sourcePath !== path))};
-        if (m.comparison && [...m.comparison.left,...m.comparison.right].some(hit=>hit.documentId===documentId)) {
+        if (m.comparison && (m.comparison.leftDocumentId===documentId || m.comparison.rightDocumentId===documentId ||
+            [...m.comparison.left,...m.comparison.right].some(hit=>hit.documentId===documentId))) {
           delete next.comparison;
           next.text = 'Comparison evidence purged.';
         }

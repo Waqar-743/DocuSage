@@ -15,11 +15,13 @@ function readSets(): SourceSet[] {
 let activeSearch: string | undefined;
 let readerGeneration = 0;
 let compareGeneration = 0;
+let activeComparison:string|undefined;
 type DocumentState = {
   removalImpact: (path:string) => {chatIds:string[]; setIds:string[]; revisionIds:string[]; retainedSpans:number};
   indexJobs: Record<string,IndexProgress>;
   controlIndexJob: (path:string, action:IndexAction) => Promise<void>;
   compareDocuments: (leftId:string, rightId:string, question:string) => Promise<void>;
+  cancelComparison: () => void;
   comparison: DocumentComparison | null;
   comparing: boolean;
   comparisonError: string | null;
@@ -52,16 +54,24 @@ type DocumentState = {
 
 export const useDocumentStore = create<DocumentState>((set, get) => ({
   comparison:null, comparing:false, comparisonError:null,
+  cancelComparison: () => {
+    ++compareGeneration;
+    if (activeComparison) void api.stopChat(activeComparison).catch(()=>{});
+    activeComparison=undefined;
+    set({comparing:false});
+  },
   compareDocuments: async (leftId,rightId,question) => {
+    get().cancelComparison();
     const generation = ++compareGeneration;
+    const requestId=activeComparison=crypto.randomUUID();
     set({comparison:null, comparing:true, comparisonError:null});
     try {
-      const comparison = await api.compareDocuments(leftId,rightId,question);
+      const comparison = await api.compareDocuments(leftId,rightId,question,requestId);
       if (generation === compareGeneration) set({comparison});
     } catch (err) {
       if (generation === compareGeneration) set({comparisonError:String(err)});
     } finally {
-      if (generation === compareGeneration) set({comparing:false});
+      if (generation === compareGeneration) {activeComparison=undefined; set({comparing:false});}
     }
   },
   results: [], searching: false, searchError: null, selectedEvidence: null, reading:false, readerError:null,
@@ -169,7 +179,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       report({...get().indexJobs[filePath],stage:res.partialPages?.length ? 'partial' : 'ready'});
       get().cancelSearch();
       ++readerGeneration;
-      ++compareGeneration;
+      get().cancelComparison();
       set({comparison:null, comparing:false, comparisonError:null, results:[], searchError:null,
         selectedEvidence:null, reading:false, readerError:null});
       const doc: IndexedDocument = {
@@ -218,6 +228,8 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       let affected = c.attachedDocPaths.includes(path);
       for (const b of c.branches) for (const m of b.messages) {
         const hits = m.comparison ? [...m.comparison.left,...m.comparison.right] : [];
+        if (m.comparison?.leftDocumentId===doc.id || m.comparison?.rightDocumentId===doc.id ||
+            m.telemetry?.scope?.some(d=>d.documentId===doc.id)) affected=true;
         for (const ref of m.telemetry?.citations ?? []) {
           if (ref.sourcePath===path) affected=true;
           if (ref.cited && ref.evidence) hits.push(ref.evidence);
@@ -242,7 +254,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       const sourceSets = get().sourceSets.map(s => ({...s, documentIds:s.documentIds.filter(id => id !== removed)})).filter(s => s.documentIds.length);
       get().cancelSearch();
       ++readerGeneration;
-      ++compareGeneration;
+      get().cancelComparison();
       set({comparison:null, comparing:false, comparisonError:null, readerError:null, searchError:null});
       set((s) => ({ documents: s.documents.filter(d => d.path !== filePath), sourceSets,
         reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));

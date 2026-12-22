@@ -148,6 +148,16 @@ pub struct Hit {
     pub source: MatchSource,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingWindow {
+    pub focus: Evidence,
+    pub before: Option<Evidence>,
+    pub after: Option<Evidence>,
+    pub snapshot: bool,
+    pub updated_at: i64,
+}
+
 impl VectorStore {
     pub fn resolve(&self, scope: &[String], paths: bool) -> Result<Vec<IndexedDocument>, String> {
         if scope.is_empty() {
@@ -200,6 +210,52 @@ impl VectorStore {
             )?
             .remove(0);
         read(&self.open()?, &doc, id)
+    }
+
+    // Snapshot mode is an explicit reader-only operation. It never grants
+    // access to an original file and never enters a send or search scope.
+    pub fn reading_window(&self, id: &str, snapshot: bool) -> Result<ReadingWindow, String> {
+        let doc_id = id.split(':').next().ok_or("SourceUnavailable")?;
+        let doc = if snapshot {
+            self.open()?
+                .query_row(
+                    "SELECT d.id,d.source_path,d.document_name,d.chunk_count,
+                d.char_count,d.embedding_model,d.updated_at,0,r.revision,r.partial
+                FROM documents d JOIN revisions r ON r.document_id=d.id WHERE d.id=?1",
+                    [doc_id],
+                    Self::document_row,
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        "SourceUnavailable: snapshot removed".into()
+                    }
+                    _ => format!("IndexError: {e}"),
+                })?
+        } else {
+            self.resolve(&[doc_id.to_string()], false)?.remove(0)
+        };
+        let mut db = self.open()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let focus = read(&tx, &doc, id)?;
+        let position = id
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or("Invalid span ID")?;
+        let adjacent = |n: usize| read(&tx, &doc, &format!("{}:{}:{n}", doc.id, focus.revision_id));
+        let before = position.checked_sub(1).map(adjacent).transpose()?;
+        let after = position
+            .checked_add(1)
+            .filter(|n| *n < doc.chunk_count)
+            .map(adjacent)
+            .transpose()?;
+        Ok(ReadingWindow {
+            focus,
+            before,
+            after,
+            snapshot,
+            updated_at: doc.updated_at,
+        })
     }
 
     pub fn passages(
@@ -341,7 +397,26 @@ mod tests {
         assert_eq!(workspace.evidence(&hit.id).unwrap().text, text);
         std::fs::write(path, text.replace("123", "456")).unwrap();
         assert!(workspace.evidence(&hit.id).is_err());
+        assert!(workspace.reading_window(&hit.id, false).is_err());
+        assert_eq!(
+            workspace.reading_window(&hit.id, true).unwrap().focus.text,
+            text
+        );
+        let body = "Clause 😀 and terms\n".repeat(400);
+        std::fs::write(path, &body).unwrap();
+        let data = Publication::extract(path, &Default::default()).unwrap();
+        workspace.publish(path, "test", &data).unwrap();
+        assert!(workspace.reading_window(&hit.id, true).is_err());
+        let middle = format!("{}:{}:1", id, data.revision);
+        let window = workspace.reading_window(&middle, false).unwrap();
+        assert!(window.before.unwrap().start_byte < window.focus.start_byte);
+        assert!(window.after.unwrap().start_byte > window.focus.start_byte);
+        assert_eq!(
+            window.focus.text,
+            body[window.focus.start_byte..window.focus.end_byte]
+        );
         workspace.delete_document(path).unwrap();
+        assert!(workspace.reading_window(&middle, true).is_err());
         assert!(workspace.list_documents().unwrap().is_empty());
         assert_eq!(old.list_documents().unwrap().len(), 1);
         assert!(file.exists());
