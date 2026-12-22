@@ -31,6 +31,9 @@ export type SearchMatch = {
 };
 
 type ChatState = {
+  checkpointWorkspace: () => Promise<void>;
+  searchWorkspace: (query:string,offset?:number) => Promise<api.HistoryHit[]>;
+  recoveryBackup: () => Promise<string | null>;
   pendingPlans: ChatPlan[];
   saveComparison: (comparison: DocumentComparison) => void;
   confirmPlan: (id: string) => Promise<void>;
@@ -202,6 +205,16 @@ async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse>
 const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
+  checkpointWorkspace: async () => {
+    const { mirror } = await import('../lib/migration');
+    await mirror(loadOrMigrateState());
+    localStorage.setItem('docusage:experimental-checkpoints','true');
+  },
+  searchWorkspace: (query,offset) => api.searchHistory(query,offset),
+  recoveryBackup: async () => {
+    const backup = await api.recoverChats();
+    return backup ? JSON.stringify(backup) : null;
+  },
   pendingPlans: [],
   saveComparison: comparison => {
     const current = get().getActiveChat();

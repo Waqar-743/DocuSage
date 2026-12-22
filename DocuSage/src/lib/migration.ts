@@ -1,4 +1,5 @@
 import type { AppearanceTheme, ChatBranch, ChatFolder, ChatMessageItem, ChatSession } from '../types';
+import { checkpointChats } from './api';
 import { isValidTheme } from './themes';
 
 export const V1_STORAGE_KEY = 'docusage:app-state:v1';
@@ -262,8 +263,26 @@ export function persistV2State(state: PersistedV2State): void {
       }
       return value;
     });
+    if (localStorage.getItem('docusage:experimental-checkpoints') === 'true') {
+      void mirror(JSON.parse(snapshot));
+    }
     localStorage.setItem(V2_STORAGE_KEY, snapshot);
   } catch {
     window.dispatchEvent(new Event('docusage-storage-error'));
   }
+}
+
+// Serialize writes and advance the diff base only after SQLite commits.
+let writes = Promise.resolve();
+let committed = new Map<string,string>();
+export function mirror(state:PersistedV2State):Promise<void> {
+  const next = writes.then(async () => {
+    const {chats,...metadata} = state;
+    const records = new Map(chats.map(c => [c.id, JSON.stringify(c)]));
+    const changed = chats.filter(c => committed.get(c.id) !== records.get(c.id));
+    await checkpointChats({metadata,chats:changed,orderedIds:[...records.keys()]});
+    committed = records;
+  });
+  writes = next.catch(() => { committed.clear(); window.dispatchEvent(new Event('docusage-storage-error')); });
+  return next;
 }

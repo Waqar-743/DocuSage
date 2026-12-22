@@ -572,3 +572,31 @@ export function comparisonMarkdown(data:DocumentComparison, includeQuotes=false)
   return ['### ' + escape(data.question),'','| ' + escape(data.leftName ?? 'Left') + ' | ' + escape(data.rightName ?? 'Right') + ' |',
     '| --- | --- |','| ' + excerpts(data.left) + ' | ' + excerpts(data.right) + ' |'].join('\n');
 }
+
+import type { PersistedV2State } from './migration';
+export type WorkspacePatch = {
+  metadata: Omit<PersistedV2State, 'chats'>;
+  chats: PersistedV2State['chats'];
+  orderedIds: string[];
+};
+export type HistoryHit = {chatId:string; branchId:string; position:number; text:string};
+let mockCheckpoint: PersistedV2State | null = null;
+export async function checkpointChats(patch:WorkspacePatch):Promise<void> {
+  if (isTauri()) return invoke('checkpoint_chats',{patch});
+  const records = new Map([...(mockCheckpoint?.chats ?? []), ...patch.chats].map(c => [c.id,c]));
+  const chats = patch.orderedIds.map(id => {
+    const chat = records.get(id);
+    if (!chat) throw Error('Incomplete snapshot');
+    return chat;
+  });
+  mockCheckpoint = structuredClone({...patch.metadata,chats});
+}
+export async function recoverChats():Promise<PersistedV2State|null> {
+  return isTauri() ? invoke('recover_chats') : structuredClone(mockCheckpoint);
+}
+export async function searchHistory(query:string,offset=0):Promise<HistoryHit[]> {
+  if (isTauri()) return invoke('search_history',{query,offset});
+  return (mockCheckpoint?.chats ?? []).flatMap(c => c.branches.flatMap(b => b.messages.flatMap((m,position) =>
+    m.text.toLowerCase().includes(query.toLowerCase()) ? [{chatId:c.id,branchId:b.id,position,text:m.text}] : []
+  ))).slice(offset,offset+50);
+}

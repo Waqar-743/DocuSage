@@ -1669,3 +1669,32 @@ pub async fn compare_documents(
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[tauri::command]
+pub async fn checkpoint_chats(
+    app: tauri::AppHandle,
+    patch: crate::services::chat_workspace::Checkpoint,
+) -> Result<(), String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.checkpoint(patch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn recover_chats(app: tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.snapshot())
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn search_history(
+    app: tauri::AppHandle,
+    query: String,
+    offset: usize,
+) -> Result<Vec<crate::services::chat_workspace::SearchRow>, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.search_history(&query, offset))
+        .await
+        .map_err(|e| e.to_string())?
+}

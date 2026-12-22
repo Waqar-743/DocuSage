@@ -27,3 +27,7 @@ chat.exportBackupJson({paths:false, excerpts:false}) omits attachment paths and 
 ## Optional packs (disabled)
 
 Only test harnesses exist for English BGE and PDFium/Tesseract. Show partialPages as possible low coverage, never infer missing clauses. Explain that the user can run local OCR separately and import a searchable copy. No downloads or activation controls.
+
+## SQLite checkpoints (experimental, implemented, default off)
+
+In Advanced offer chat.checkpointWorkspace() only after warning that this creates another plaintext copy. This enables asynchronous incremental checkpoints. Existing WebView storage stays authoritative. chat.searchWorkspace(query,offset=0) returns 50 HistoryHit rows with chatId, branchId, position and text. chat.recoveryBackup() returns JSON or null for explicit export. API checkpointChats(patch), searchHistory(query,offset), recoverChats(). While pending disable retries, display errors including docusage-storage-error and show empty for null or no hits. Do not import automatically.
