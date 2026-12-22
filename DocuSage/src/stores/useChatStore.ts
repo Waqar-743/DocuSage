@@ -569,7 +569,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       providerState.dismissLocalSetup();
     }
 
-    const providerLabel = provider?.name ?? 'Local';
+    const providerLabel = provider?.name ?? (targetProviderId === 'local' ? 'Local' : targetProviderId);
     const modelLabel =
       opts?.modelOverride ??
       (provider?.provider === 'local' ? providerState.connectedModel ?? 'GGUF' : provider?.model ?? undefined);
