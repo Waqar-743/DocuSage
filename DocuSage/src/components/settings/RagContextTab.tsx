@@ -1,12 +1,46 @@
 import React, { useEffect, useState } from 'react';
-import { RotateCcw, Save } from 'lucide-react';
-import { THEMES } from '../../lib/themes';
+import { CheckCircle2, ChevronRight } from 'lucide-react';
 import { useProviderStore } from '../../stores/useProviderStore';
-import { useUiStore } from '../../stores/useUiStore';
-import type { EmbeddingBackendKind, RagConfig } from '../../types';
+import type { RagConfig } from '../../types';
+import { Switch, useTheme } from '../common/ui';
 
+const Slider: React.FC<{
+  label: string;
+  help: string;
+  value: number;
+  display: string;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}> = ({ label, help, value, display, min, max, step, onChange }) => {
+  const theme = useTheme();
+  return (
+    <label className="block py-3">
+      <span className="flex items-baseline justify-between gap-3">
+        <span className="text-[13px] font-medium">{label}</span>
+        <span className="text-[13px] tabular-nums">{display}</span>
+      </span>
+      <span className={`block text-xs mt-0.5 mb-2 ${theme.textMuted}`}>{help}</span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="w-full"
+      />
+    </label>
+  );
+};
+
+/**
+ * Document search settings. Search is keyword based and runs on this
+ * computer; there is no embedding choice to make (see FRONTEND_CONTRACT.md).
+ */
 export const RagContextTab: React.FC = () => {
-  const theme = useUiStore((s) => THEMES[s.theme]);
+  const theme = useTheme();
   const ragConfig = useProviderStore((s) => s.ragConfig);
   const saveRagConfig = useProviderStore((s) => s.saveRagConfig);
   const resetRagConfig = useProviderStore((s) => s.resetRagConfig);
@@ -18,194 +52,130 @@ export const RagContextTab: React.FC = () => {
     setDraft(ragConfig);
   }, [ragConfig]);
 
+  const dirty = JSON.stringify(draft) !== JSON.stringify(ragConfig);
+  const set = (patch: Partial<RagConfig>) => {
+    setStatusMsg(null);
+    setDraft({ ...draft, ...patch });
+  };
+
   const handleSave = async () => {
     setStatusMsg(null);
-    const ok = await saveRagConfig(draft);
-    if (ok) setStatusMsg('Saved Smart Context settings.');
+    const ok = await saveRagConfig({ ...draft, embedding: { ...draft.embedding, backend: 'none' } });
+    if (ok) setStatusMsg('Saved.');
   };
 
   const handleReset = async () => {
     setStatusMsg(null);
     const ok = await resetRagConfig();
-    if (ok) setStatusMsg('Reset to defaults.');
+    if (ok) setStatusMsg('Back to the recommended settings.');
   };
 
+  const card = `rounded-lg border px-4 ${theme.border} ${theme.surfaceBg}`;
+
   return (
-    <div className="space-y-4 text-xs">
-      <div>
-        <h3 className="text-sm font-semibold">Smart Context Routing & Hybrid RAG</h3>
-        <p className={theme.textMuted}>
-          Documents under the threshold are injected verbatim (`Full Context`). Larger documents automatically switch to Hybrid SQLite FTS5 + Vector RAG within your token budget.
-        </p>
+    <div className="max-w-2xl space-y-5">
+      <div className={`flex items-start gap-2.5 rounded-lg border px-4 py-3 ${theme.border} ${theme.surfaceBg}`}>
+        <CheckCircle2 className={`w-4 h-4 mt-0.5 shrink-0 ${theme.accentText}`} />
+        <div>
+          <p className="text-[13px] font-medium">Keyword search ready</p>
+          <p className={`text-xs mt-0.5 leading-relaxed ${theme.textMuted}`}>
+            Your files are indexed and searched on this computer. Only the passages that match a question are given to the model.
+          </p>
+        </div>
       </div>
 
-      <label className={`flex items-center justify-between gap-3 p-3 rounded-xl border ${theme.surfaceBg} ${theme.border}`}>
+      <div className={`${card} ds-divide`}>
         <div>
-          <div className="font-medium">Force Hybrid RAG Always</div>
-          <div className={`text-[11px] ${theme.textMuted}`}>
-            Run Hybrid/FTS5 retrieval even on small documents (&le; {draft.fullContextThreshold.toLocaleString()} chars) to save tokens.
-          </div>
+          <Switch
+            checked={!draft.forceRagAlways}
+            onChange={(on) => set({ forceRagAlways: !on })}
+            label="Read small files in full"
+            description={`Files under ${draft.fullContextThreshold.toLocaleString()} characters are given to the model whole instead of searched.`}
+          />
         </div>
-        <input
-          type="checkbox"
-          checked={draft.forceRagAlways}
-          onChange={(e) => setDraft({ ...draft, forceRagAlways: e.target.checked })}
-          className="w-4 h-4 accent-emerald-500"
+        <Slider
+          label="Small file limit"
+          help="Files up to this size count as small."
+          value={draft.fullContextThreshold}
+          display={`${draft.fullContextThreshold.toLocaleString()} characters`}
+          min={2000}
+          max={48000}
+          step={1000}
+          onChange={(v) => set({ fullContextThreshold: v })}
         />
-      </label>
+        <Slider
+          label="Text per question"
+          help="The most file text sent with one question. More gives fuller answers but is slower and, for online services, costs more."
+          value={draft.tokenBudget}
+          display={`${draft.tokenBudget.toLocaleString()} tokens`}
+          min={1000}
+          max={16000}
+          step={500}
+          onChange={(v) => set({ tokenBudget: v })}
+        />
+      </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <div className="flex justify-between">
-            <span className="font-medium">Full Context Threshold</span>
-            <span className="font-mono">{draft.fullContextThreshold.toLocaleString()} chars</span>
-          </div>
-          <input
-            type="range"
-            min={2000}
-            max={48000}
-            step={1000}
-            value={draft.fullContextThreshold}
-            onChange={(e) => setDraft({ ...draft, fullContextThreshold: Number(e.target.value) })}
-            className="w-full accent-emerald-500"
-          />
-        </label>
-
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <div className="flex justify-between">
-            <span className="font-medium">RAG Token Budget</span>
-            <span className="font-mono">{draft.tokenBudget.toLocaleString()} tok</span>
-          </div>
-          <input
-            type="range"
-            min={1000}
-            max={16000}
-            step={500}
-            value={draft.tokenBudget}
-            onChange={(e) => setDraft({ ...draft, tokenBudget: Number(e.target.value) })}
-            className="w-full accent-emerald-500"
-          />
-        </label>
-
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <div className="flex justify-between">
-            <span className="font-medium">Chunk Size (tokens)</span>
-            <span className="font-mono">{draft.chunkSize}</span>
-          </div>
-          <input
-            type="range"
-            min={150}
-            max={1200}
-            step={50}
-            value={draft.chunkSize}
-            onChange={(e) => setDraft({ ...draft, chunkSize: Number(e.target.value) })}
-            className="w-full accent-emerald-500"
-          />
-        </label>
-
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <div className="flex justify-between">
-            <span className="font-medium">Chunk Overlap (tokens)</span>
-            <span className="font-mono">{draft.chunkOverlap}</span>
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={Math.min(300, draft.chunkSize - 20)}
-            step={10}
-            value={draft.chunkOverlap}
-            onChange={(e) => setDraft({ ...draft, chunkOverlap: Number(e.target.value) })}
-            className="w-full accent-emerald-500"
-          />
-        </label>
-
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <div className="flex justify-between">
-            <span className="font-medium">Top-K Chunks</span>
-            <span className="font-mono">{draft.topK}</span>
-          </div>
-          <input
-            type="range"
+      <details className="group">
+        <summary className={`inline-flex items-center gap-1 cursor-pointer select-none text-[13px] font-medium ${theme.textMuted}`}>
+          <ChevronRight className="w-4 h-4 transition-transform group-open:rotate-90" />
+          Advanced
+        </summary>
+        <div className={`mt-2 ${card} ds-divide`}>
+          <Slider
+            label="Passages per question"
+            help="How many matching passages to look at for each question."
+            value={draft.topK}
+            display={String(draft.topK)}
             min={1}
             max={20}
             step={1}
-            value={draft.topK}
-            onChange={(e) => setDraft({ ...draft, topK: Number(e.target.value) })}
-            className="w-full accent-emerald-500"
+            onChange={(v) => set({ topK: v })}
           />
-        </label>
-
-        <label className={`rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-          <span className="font-medium">Embedding Backend</span>
-          <select
-            value={draft.embedding.backend}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                embedding: { ...draft.embedding, backend: e.target.value as EmbeddingBackendKind },
-              })
-            }
-            className={`w-full rounded-lg border px-2.5 py-1.5 ${theme.inputBg} ${theme.border}`}
-          >
-            <option value="auto" className={theme.selectOption}>Auto (Local → Active Provider → FTS5)</option>
-            <option value="none" className={theme.selectOption}>FTS5 Offline Only (Zero ML)</option>
-            <option value="localLlama" className={theme.selectOption}>Built-in llama-server (/v1/embeddings)</option>
-            <option value="ollama" className={theme.selectOption}>Ollama (/api/embed)</option>
-            <option value="gemini" className={theme.selectOption}>Google Gemini (gemini-embedding-001)</option>
-            <option value="openAiCompatible" className={theme.selectOption}>OpenAI-Compatible (/v1/embeddings)</option>
-          </select>
-        </label>
-      </div>
-
-      {draft.embedding.backend !== 'none' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="space-y-1">
-            <span className={theme.textMuted}>Embedding Model (optional override)</span>
-            <input
-              value={draft.embedding.model}
-              onChange={(e) =>
-                setDraft({ ...draft, embedding: { ...draft.embedding, model: e.target.value } })
-              }
-              placeholder="e.g. nomic-embed-text, gemini-embedding-001"
-              className={`w-full rounded-lg border px-2.5 py-1.5 ${theme.inputBg} ${theme.border}`}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className={theme.textMuted}>Embedding Endpoint Base URL (optional)</span>
-            <input
-              value={draft.embedding.baseUrl ?? ''}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  embedding: { ...draft.embedding, baseUrl: e.target.value || null },
-                })
-              }
-              placeholder="http://localhost:11434"
-              className={`w-full rounded-lg border px-2.5 py-1.5 ${theme.inputBg} ${theme.border}`}
-            />
-          </label>
+          <Slider
+            label="Passage length"
+            help="Applies to files you add from now on."
+            value={draft.chunkSize}
+            display={`${draft.chunkSize} tokens`}
+            min={150}
+            max={1200}
+            step={50}
+            onChange={(v) => set({ chunkSize: v, chunkOverlap: Math.min(draft.chunkOverlap, v - 20) })}
+          />
+          <Slider
+            label="Passage overlap"
+            help="Text repeated between neighbouring passages so sentences are not cut in half."
+            value={draft.chunkOverlap}
+            display={`${draft.chunkOverlap} tokens`}
+            min={0}
+            max={Math.min(300, draft.chunkSize - 20)}
+            step={10}
+            onChange={(v) => set({ chunkOverlap: v })}
+          />
         </div>
-      )}
+      </details>
 
-      {statusMsg && <p className={`text-[11.5px] font-medium ${theme.accentText}`}>{statusMsg}</p>}
-
-      <div className="flex items-center justify-end gap-2 pt-2">
-        <button
-          type="button"
-          onClick={() => void handleReset()}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border ${theme.border} ${theme.hoverBg}`}
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          <span>Reset</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleSave()}
-          className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium ${theme.accent}`}
-        >
-          <Save className="w-3.5 h-3.5" />
-          <span>Save Settings</span>
-        </button>
+      <div className="flex items-center justify-between gap-3">
+        <p className={`text-[13px] ${theme.accentText}`} role="status">
+          {statusMsg}
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleReset()}
+            className={`h-8 px-3 rounded-md border text-[13px] ${theme.border} ${theme.hoverBg}`}
+            title="Return to the recommended settings"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!dirty}
+            onClick={() => void handleSave()}
+            className={`h-8 px-4 rounded-md text-[13px] font-medium disabled:opacity-45 ${theme.accent}`}
+          >
+            Save
+          </button>
+        </div>
       </div>
     </div>
   );
