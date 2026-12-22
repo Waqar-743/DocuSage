@@ -147,6 +147,10 @@ describe('evidence and consent', () => {
     await documents.searchPassages([id],'unmatched');
     expect(useDocumentStore.getState().results).toEqual([]);
     for (let n=0;n<2;n++) useChatStore.getState().createChat({attachedDocPaths:[doc!.path]});
+    const impact = documents.removalImpact(doc!.path);
+    expect(impact.chatIds).toHaveLength(2);
+    expect(impact.setIds).toHaveLength(1);
+    expect(impact.revisionIds).toEqual([doc!.revisionId]);
     await documents.removeDocument(doc!.path);
     expect(useDocumentStore.getState().sourceSets).toHaveLength(0);
     await expect(api.readEvidence(hit.id)).rejects.toThrow();
@@ -197,6 +201,33 @@ it('pins both comparison sides, exports optional quotes and rejects stale reader
   expect(useChatStore.getState().getActiveBranch().messages.slice(-1)[0].comparison).toEqual(result);
   await api.ingestDocument('/left/terms.txt');
   await expect(api.readEvidence(result.left[0].id)).rejects.toThrow();
+  useChatStore.getState().purgeEvidence(left.id!);
+  useChatStore.getState().resetFromStorage();
+  expect(useChatStore.getState().getActiveBranch().messages.slice(-1)[0]?.comparison).toBeUndefined();
+});
+
+it('checks branch membership and pages checkpoints without accepting malformed backups', async () => {
+  localStorage.clear();
+  const chat = useChatStore.getState;
+  chat().resetFromStorage();
+  const current=chat().getActiveChat();
+  const branch=current.activeBranchId;
+  const snapshot=JSON.parse(chat().exportBackupJson());
+  snapshot.chats[0].branches[0].messages=Array.from({length:64},(_,i)=>({
+    id:'m'+i, sender:'bot', text:'item '+i, createdAt:i, isStreaming:i===63,
+  }));
+  expect(chat().importBackupJson(JSON.stringify(snapshot))).toBe(true);
+  expect(chat().getActiveBranch().messages[63].interrupted).toBe(true);
+  snapshot.chats[0].branches[0].parentBranchId=branch;
+  expect(chat().importBackupJson(JSON.stringify(snapshot))).toBe(false);
+  expect(chat().getActiveBranch().messages).toHaveLength(64);
+  await chat().checkpointWorkspace();
+  const page=await api.historyPage(current.id,branch);
+  expect(page[0].position).toBe(14);
+  expect(await api.historyPage(current.id,branch,14)).toHaveLength(14);
+  expect((await api.workspaceHealth(true)).messages).toBe(64);
+  localStorage.clear();
+  chat().resetFromStorage();
 });
 
 it('rejects external bypass, replaces reviews and cancels on detach', async () => {

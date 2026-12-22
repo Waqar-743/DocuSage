@@ -178,6 +178,7 @@ async fn context(
     state: &AppState,
     req: &ChatSendRequest,
     local: bool,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<PreparedContext, String> {
     let mut config = state.rag_config.read().unwrap().clone().lexical();
     config.validate()?;
@@ -193,7 +194,7 @@ async fn context(
             config.token_budget,
         )?;
     }
-    let store = vector_store_for(app)?;
+    let store = vector_store_for(app)?.cancellable(cancel);
     prepare_context(
         &req.request_id,
         &req.prompt,
@@ -223,7 +224,7 @@ pub async fn prepare_chat(
     }
     let model = effective_model(&provider, req.model_override.as_deref())?;
     crate::services::context_budget::compact(&mut req.history, 6000);
-    let prepared = context(&app, &state, &req, false).await?;
+    let prepared = context(&app, &state, &req, false, handle.token.clone()).await?;
     let (payload, fingerprint) = render(&provider, &req, &prepared)?;
     let destination = payload.url;
     let plan_id = uuid::Uuid::new_v4().to_string();
@@ -293,7 +294,7 @@ async fn execute(
     if is_local == approval.is_some() {
         return Err("Provider changed or remote review required".into());
     }
-    let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local)=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
+    let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local,handle.token.clone())=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
     if handle.token.is_cancelled() {
         return Err("Cancelled".into());
     }
@@ -518,7 +519,10 @@ pub async fn ingest_document(
     let ticket = state.jobs.begin(key.clone())?;
     let control = ticket.control.clone();
     let publication = state.publication.clone();
-    let _writer = state.imports.lock().await;
+    let _writer = tokio::select! {
+        guard = state.imports.lock() => guard,
+        _ = control.cancellation.cancelled() => return Err("Cancelled".into()),
+    };
     let store = vector_store_for(&app)?;
     let picked = pick.is_some();
     let picks = state.picks.clone();
@@ -544,6 +548,23 @@ pub async fn ingest_document(
             .ok_or("Missing filename")?
             .to_string_lossy()
             .into_owned();
+        if let Some(doc) = docs.iter().find(|d| d.path == source_path && d.revision_id.is_some()) {
+            let hash = crate::services::index_jobs::digest_with(&source_path,Some(&control.cancellation))?;
+            let revision = format!("v3-{}-{}-{hash}", cfg.chunk_size, cfg.chunk_overlap);
+            if doc.revision_id.as_ref() == Some(&revision) {
+                control.checkpoint()?;
+                let _publication = publication.lock().unwrap();
+                control.ensure_active()?;
+                if canonical_source(&file_path) != source_path || !store.has_document(&source_path)? {
+                    return Err("Choose the file again".into());
+                }
+                return Ok(IngestResult {
+                    id:doc.id.clone(), revision_id:revision, partial_pages:doc.partial_pages.clone(),
+                    file_name, chunk_count:doc.chunk_count, char_count:doc.char_count, source_path,
+                    has_embeddings:false, embedding_model:None,
+                });
+            }
+        }
         let data = Publication::extract_with(&source_path, &cfg, |page, total| {
             control.checkpoint()?;
             let stage = if total == 1 && page == 0 {
@@ -557,7 +578,7 @@ pub async fn ingest_document(
             );
             Ok(())
         })?;
-        if crate::services::index_jobs::digest(&source_path)? != data.digest {
+        if crate::services::index_jobs::digest_with(&source_path,Some(&control.cancellation))? != data.digest {
             return Err("File changed during import. Retry.".into());
         }
         control.checkpoint()?;
@@ -571,14 +592,7 @@ pub async fn ingest_document(
         if !authorized || canonical_source(&file_path) != source_path {
             return Err("Choose the file again".into());
         }
-        let id = if let Some(existing) = docs
-            .iter()
-            .find(|d| d.path == source_path && d.revision_id.as_ref() == Some(&data.revision))
-        {
-            existing.id.clone()
-        } else {
-            store.publish(&source_path, &file_name, &data)?
-        };
+        let id = store.publish(&source_path, &file_name, &data)?;
         Ok(IngestResult {
             id,
             revision_id: data.revision,
@@ -607,8 +621,14 @@ pub async fn search_passages(
     request_id: String,
 ) -> Result<Vec<Evidence>, String> {
     let request = state.register_request(&request_id)?;
-    let store = vector_store_for(&app)?;
+    let store = vector_store_for(&app)?.cancellable(request.token.clone());
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let permit = tokio::select! {
+        permit=READS.acquire()=>permit.map_err(|e|e.to_string())?,
+        _=request.token.cancelled()=>return Err("Cancelled".into()),
+    };
     let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let docs = store.resolve(&scope, false)?;
         store
             .passages(&docs, &query, limit, usize::MAX, false)
@@ -1803,6 +1823,18 @@ pub async fn compare_documents(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn workspace_health(app:tauri::AppHandle, rebuild:bool) -> Result<crate::services::chat_workspace::WorkspaceHealth,String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.health(rebuild)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+pub async fn history_page(app:tauri::AppHandle, chat_id:String, branch_id:String, before:Option<usize>) -> Result<Vec<crate::services::chat_workspace::SearchRow>,String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.history_page(&chat_id,&branch_id,before)).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]

@@ -69,6 +69,7 @@ pub struct HybridSearchResult {
 #[derive(Clone)]
 pub struct VectorStore {
     db_path: PathBuf,
+    pub(super) cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 fn unix_now() -> i64 {
@@ -177,7 +178,15 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
 
 impl VectorStore {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            cancel: None,
+        }
+    }
+
+    pub fn cancellable(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = Some(token);
+        self
     }
 
     pub fn db_path(&self) -> &Path {
@@ -192,6 +201,20 @@ impl VectorStore {
         }
         let conn = Connection::open(&self.db_path)
             .map_err(|e| format!("Cannot open SQLite vector store: {e}"))?;
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !matches!(version, 0 | 3) {
+            return Err(format!(
+                "Unsupported workspace version {version}. Open it with the matching app."
+            ));
+        }
+        if let Some(token) = self.cancel.clone() {
+            if token.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            conn.progress_handler(2000, Some(move || token.is_cancelled()));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -200,6 +223,10 @@ impl VectorStore {
         )
         .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))?;
         self.ensure_schema(&conn)?;
+        if version == 0 && self.db_path.ends_with("workspace-v3.db") {
+            conn.pragma_update(None, "user_version", 3)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(conn)
     }
 
@@ -435,30 +462,34 @@ impl VectorStore {
             .map_err(|e| format!("Failed to prepare list_documents: {e}"))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(IndexedDocument {
-                    revision_id: row.get(8)?,
-                    partial_pages: serde_json::from_str(
-                        &row.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                    )
-                    .unwrap_or_default(),
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    name: row.get(2)?,
-                    chunk_count: row.get::<_, i64>(3)?.max(0) as usize,
-                    char_count: row.get::<_, i64>(4)?.max(0) as usize,
-                    embedding_model: row.get(5)?,
-                    updated_at: row.get(6)?,
-                    has_embeddings: row.get::<_, i64>(7)? != 0,
-                })
-            })
+            .query_map([], Self::document_row)
             .map_err(|e| format!("Failed to query indexed documents: {e}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("Failed to decode document row: {e}"))
+    }
 
-        let mut docs = Vec::new();
-        for row in rows {
-            docs.push(row.map_err(|e| format!("Failed to decode document row: {e}"))?);
-        }
-        Ok(docs)
+    pub(super) fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedDocument> {
+        Ok(IndexedDocument {
+            revision_id: row.get(8)?,
+            partial_pages: match row.get::<_, Option<String>>(9)? {
+                Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        9,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+                None => vec![],
+            },
+            id: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            chunk_count: row.get::<_, i64>(3)?.max(0) as usize,
+            char_count: row.get::<_, i64>(4)?.max(0) as usize,
+            embedding_model: row.get(5)?,
+            updated_at: row.get(6)?,
+            has_embeddings: row.get::<_, i64>(7)? != 0,
+        })
     }
 
     pub fn has_document(&self, source_path: &str) -> Result<bool, String> {

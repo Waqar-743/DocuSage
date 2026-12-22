@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
-import { createEmptyChat, loadOrMigrateState, mirror, persistV2State } from '../lib/migration';
+import { createEmptyChat, loadOrMigrateState, mirror, parseBackup, persistV2State, recoveredState } from '../lib/migration';
 import type {
   DocumentComparison, ChatPlan, ChatBranch,
   ChatFolder,
@@ -113,7 +113,7 @@ function syncPersist(state: Pick<ChatState, 'chats' | 'folders' | 'activeChatId'
   // A full write supersedes any pending draft write.
   cancelScheduledPersist();
   const cur = loadOrMigrateState();
-  persistV2State({
+  return persistV2State({
     ...cur,
     chats: state.chats,
     folders: state.folders,
@@ -186,8 +186,12 @@ function cancelReviews(chatId?: string) {
 const reviewing = new Set<string>();
 async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse> {
   const id = req.requestId;
+  const accept = (response:api.ChatSendResponse) => {
+    if (stopped.has(id)) throw Error('Generation stopped.');
+    return response;
+  };
   try {
-    if (req.providerId === 'local') return await api.chatSend(req);
+    if (req.providerId === 'local') return accept(await api.chatSend(req));
     reviewing.add(id);
     while (true) {
       const plan = await api.prepareChat(req);
@@ -207,7 +211,7 @@ async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse>
       });
       if (decision === 'send' && !stopped.has(id)) {
         reviewing.delete(id);
-        return await api.confirmChat(plan.planId, plan.telemetry.mode === 'full');
+        return accept(await api.confirmChat(plan.planId, plan.telemetry.mode === 'full'));
       }
       await api.stopChat(id);
       if (decision !== 'exclude') throw Error('Review cancelled or expired');
@@ -223,8 +227,15 @@ const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
   checkpointWorkspace: async () => {
-    await mirror(loadOrMigrateState());
+    if (recoveredState() !== null || !syncPersist(get())) throw Error('Export unreadable data before checkpointing');
+    const state=loadOrMigrateState();
+    await mirror(state);
+    const copy=await api.recoverChats();
+    if (!copy || JSON.stringify(copy.chats.map(c=>c.id)) !== JSON.stringify(state.chats.map(c=>c.id)) ||
+        copy.activeChatId !== state.activeChatId) throw Error('Incomplete checkpoint');
     localStorage.setItem('docusage:experimental-checkpoints','true');
+    // Capture edits made while the first SQLite write was pending.
+    await mirror(loadOrMigrateState());
   },
   searchWorkspace: (query,offset) => api.searchHistory(query,offset),
   recoveryBackup: async () => {
@@ -244,7 +255,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cancelPlan: async id => { reviews.get(id)?.('cancel'); },
   excludeHistory: async id => { reviews.get(id)?.('exclude'); },
   detachEverywhere: path => {
-    for (const chat of get().chats) if (chat.attachedDocPaths.includes(path)) get().detachDocFromChat(chat.id, path);
+    const affected = new Set(get().chats.filter(c=>c.attachedDocPaths.includes(path)).map(c=>c.id));
+    for (const [id,stream] of Object.entries(get().activeStreams)) {
+      if (affected.has(stream.chatId)) void stopRequest(id);
+    }
+    set(s=>({chats:s.chats.map(c=>affected.has(c.id) ?
+      {...c,attachedDocPaths:c.attachedDocPaths.filter(p=>p!==path),updatedAt:Date.now()} : c)}));
+    syncPersist(get());
   },
   chats: boot.chats,
   folders: boot.folders,
@@ -418,7 +435,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       chats: s.chats.map((c) => {
         if (c.id !== chatId || c.branches.length <= 1) return c;
-        const branches = c.branches.filter((b) => b.id !== branchId);
+        const branches = c.branches.filter((b) => b.id !== branchId).map(b=>b.parentBranchId===branchId ?
+          {...b,parentBranchId:null,forkedFromMessageId:null} : b);
         const activeBranchId = c.activeBranchId === branchId ? branches[0].id : c.activeBranchId;
         return { ...c, branches, activeBranchId };
       }),
@@ -666,7 +684,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                           ...b,
                           messages: b.messages.map((m) =>
                             m.id === botMsgId
-                              ? { ...m, text: message, isStreaming: false, isError: true }
+                              ? { ...m, text: message, isStreaming: false, isError: true, interrupted:true, telemetry:undefined }
                               : m,
                           ),
                         }
@@ -829,17 +847,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   purgeEvidence: documentId => {
+    const path = useDocumentStore.getState().documents.find(d=>d.id===documentId)?.path;
     set(s => ({chats:s.chats.map(c => ({...c, branches:c.branches.map(b => ({...b,
-      messages:b.messages.map(m => m.telemetry ? {...m,telemetry:{...m.telemetry,
-        citations:m.telemetry.citations.filter(hit => hit.evidence?.documentId !== documentId)}} : m)
+      messages:b.messages.map(m => {
+        const next = {...m};
+        if (m.telemetry) next.telemetry = {...m.telemetry, citations:m.telemetry.citations.filter(hit =>
+          hit.evidence?.documentId !== documentId && (!path || hit.sourcePath !== path))};
+        if (m.comparison && [...m.comparison.left,...m.comparison.right].some(hit=>hit.documentId===documentId)) {
+          delete next.comparison;
+          next.text = 'Comparison evidence purged.';
+        }
+        return next;
+      })
     }))}))}));
+    useDocumentStore.setState({latestTelemetry:null,telemetryHistory:[],comparison:null,selectedEvidence:null,results:[]});
     syncPersist(get());
   },
   exportBackupJson: (options = {}) => {
     const { chats, folders, activeChatId, drafts } = get();
-    const { theme, sidebarWidth, sidebarCollapsed } = useUiStore.getState();
+    const { theme, appOpacity, sidebarWidth, sidebarCollapsed } = useUiStore.getState();
     return JSON.stringify(
-      { version: 2, contents: 'Plaintext conversations, drafts, folders and interface settings. Message text may contain private quotes.', exportedAt: new Date().toISOString(), theme, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
+      { version: 2, contents: 'Plaintext conversations, drafts, folders and interface settings. Message text may contain private quotes.', exportedAt: new Date().toISOString(), theme, appOpacity, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
       (key, value) => {
         if (!options.paths && key === 'attachedDocPaths') return [];
         if (!options.paths && key === 'sourcePath') return '';
@@ -852,37 +880,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   importBackupJson: (raw) => {
     try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed.chats) || parsed.chats.length === 0) return false;
-      if (parsed.version !== 2 || Object.keys(get().activeStreams).length) return false;
-      const ids = new Set<string>();
-      for (const c of parsed.chats) {
-        if (!c.id || typeof c.id !== 'string' || ids.has(c.id) || typeof c.name !== 'string' || !Array.isArray(c.branches)) return false;
-        ids.add(c.id);
-        if (!c.branches.some((b: ChatBranch) => b.id === c.activeBranchId)) return false;
-        c.attachedDocPaths = [];
-        for (const b of c.branches) {
-          if (!b.id || !Array.isArray(b.messages)) return false;
-          for (const m of b.messages) {
-            if (typeof m.text !== 'string' || !['bot','user'].includes(m.sender) || !m.id) return false;
-            if (m.isStreaming) m.interrupted = true;
-            m.isStreaming = false;
-            delete m.telemetry;
-            delete m.comparison;
-          }
-        }
-      }
-      if (Object.values(parsed.drafts ?? {}).some(v => typeof v !== 'string')) return false;
-      const activeChatId = parsed.chats.some((c: ChatSession) => c.id === parsed.activeChatId)
-        ? parsed.activeChatId
-        : parsed.chats[0].id;
-      set({
-        chats: parsed.chats,
-        folders: Array.isArray(parsed.folders) ? parsed.folders : [],
-        activeChatId,
-        drafts: parsed.drafts ?? {},
-      });
-      syncPersist(get());
+      if (Object.keys(get().activeStreams).length) return false;
+      const parsed = parseBackup(raw);
+      if (!persistV2State(parsed)) return false;
+      cancelScheduledPersist();
+      const {chats,folders,activeChatId,drafts,theme,appOpacity,sidebarWidth,sidebarCollapsed} = parsed;
+      set({chats,folders,activeChatId,drafts});
+      useUiStore.setState({theme,appOpacity,sidebarWidth,sidebarCollapsed});
       useUiStore.getState().pushToast('success', `Imported ${parsed.chats.length} chat(s) from backup.`);
       return true;
     } catch {

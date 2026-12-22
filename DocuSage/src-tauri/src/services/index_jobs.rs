@@ -38,12 +38,21 @@ pub struct Publication {
 }
 
 pub fn digest(path: &str) -> Result<String, String> {
+    digest_with(path, None)
+}
+pub fn digest_with(
+    path: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<String, String> {
     let (path, _, _) = validate_document_path(path)?;
     let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     use std::io::Read;
     let mut buf = [0u8; 65536];
     loop {
+        if cancel.is_some_and(|t| t.is_cancelled()) {
+            return Err("Cancelled".into());
+        }
         let n = input.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -195,6 +204,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Default)]
 pub struct Control {
+    pub cancellation: tokio_util::sync::CancellationToken,
     // Pauses apply between pages and before publishing. No DB lock is held here.
     state: Mutex<(bool, bool)>,
     changed: Condvar,
@@ -205,7 +215,10 @@ impl Control {
         match action {
             "pause" => state.0 = true,
             "resume" => state.0 = false,
-            "cancel" => state.1 = true,
+            "cancel" => {
+                state.1 = true;
+                self.cancellation.cancel();
+            }
             _ => return Err("Unknown job control".into()),
         }
         self.changed.notify_all();

@@ -666,7 +666,30 @@ export type WorkspacePatch = {
 };
 export type HistoryHit = {chatId:string; branchId:string; position:number; text:string};
 let mockCheckpoint: PersistedV2State | null = null;
+export type WorkspaceHealth = {
+  documents:number; legacyDocuments:number; chats:number; messages:number; legacyStorePresent:boolean;
+};
+export async function workspaceHealth(rebuild=false):Promise<WorkspaceHealth> {
+  if (isTauri()) return invoke('workspace_health',{rebuild});
+  const chats = mockCheckpoint?.chats ?? [];
+  return {documents:previewDocs.size, legacyDocuments:0, chats:chats.length, legacyStorePresent:false,
+    messages:chats.reduce((n,c)=>n+c.branches.reduce((sum,b)=>sum+b.messages.length,0),0)};
+}
+export async function historyPage(chatId:string,branchId:string,before?:number):Promise<HistoryHit[]> {
+  if (before !== undefined && (!Number.isSafeInteger(before) || before < 0)) throw Error('Invalid cursor');
+  if (isTauri()) return invoke('history_page',{chatId,branchId,before:before ?? null});
+  const messages = mockCheckpoint?.chats.find(c=>c.id===chatId)?.branches.find(b=>b.id===branchId)?.messages ?? [];
+  const end = Math.min(before ?? messages.length, messages.length);
+  const start = Math.max(0,end-50);
+  return messages.slice(start,end).map((m,i)=>({chatId,branchId,position:start+i,text:m.text}));
+}
 export async function checkpointChats(patch:WorkspacePatch):Promise<void> {
+  const ids = new Set(patch.orderedIds);
+  if (!ids.has(patch.metadata.activeChatId) || ids.size !== patch.orderedIds.length ||
+      new Set(patch.chats.map(c=>c.id)).size !== patch.chats.length ||
+      patch.chats.some(c=>!ids.has(c.id) || !c.branches.some(b=>b.id===c.activeBranchId) ||
+        new Set(c.branches.map(b=>b.id)).size !== c.branches.length ||
+        c.branches.some(b=>new Set(b.messages.map(m=>m.id)).size !== b.messages.length))) throw Error('Invalid checkpoint');
   if (isTauri()) return invoke('checkpoint_chats',{patch});
   const records = new Map([...(mockCheckpoint?.chats ?? []), ...patch.chats].map(c => [c.id,c]));
   const chats = patch.orderedIds.map(id => {
@@ -680,6 +703,7 @@ export async function recoverChats():Promise<PersistedV2State|null> {
   return isTauri() ? invoke('recover_chats') : structuredClone(mockCheckpoint);
 }
 export async function searchHistory(query:string,offset=0):Promise<HistoryHit[]> {
+  if (!query.trim()) return [];
   if (isTauri()) return invoke('search_history',{query,offset});
   return (mockCheckpoint?.chats ?? []).flatMap(c => c.branches.flatMap(b => b.messages.flatMap((m,position) =>
     m.text.toLowerCase().includes(query.toLowerCase()) ? [{chatId:c.id,branchId:b.id,position,text:m.text}] : []

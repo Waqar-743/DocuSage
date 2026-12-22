@@ -1,7 +1,57 @@
-use super::index_jobs::{digest, Evidence};
+use super::index_jobs::{digest_with, Evidence};
 use super::vector_store::{IndexedDocument, MatchSource, VectorStore};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
+
+#[cfg(windows)]
+fn ensure_space(dir: &Path, required: u64) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    // The NUL-terminated directory buffer and the output live through this call.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if free < required {
+        return Err(
+            "Insufficient free space to copy the old library. Free space and retry.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn scalar(db: &Connection, query: &str) -> Result<u64, String> {
+    db.query_row(query, [], |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
+fn sample(db: &Connection) -> Result<Vec<(i64, String, String)>, String> {
+    use sha2::{Digest, Sha256};
+    let mut stmt = db
+        .prepare("SELECT id,document_id,content FROM chunks ORDER BY id LIMIT 32")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            let content: String = r.get(2)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                hex::encode(Sha256::digest(content.as_bytes())),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())
+}
 
 // The original store remains available for rollback. Never write schema changes to it.
 pub fn initialize(target: &Path) -> Result<(), String> {
@@ -16,7 +66,28 @@ pub fn initialize(target: &Path) -> Result<(), String> {
     }
     let source = Connection::open_with_flags(&legacy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
-    let staging = target.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let version = scalar(&source, "PRAGMA data_version")?;
+    if scalar(&source, "PRAGMA user_version")? > 3 {
+        return Err("Unsupported source database version".into());
+    }
+    // Only this fixed, private staging name is eligible for crash cleanup.
+    let staging = target.with_extension("db.migrating");
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = staging.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::remove_file(&name) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    #[cfg(windows)]
+    ensure_space(
+        target.parent().ok_or("Missing workspace directory")?,
+        scalar(&source, "PRAGMA page_count")?
+            .saturating_mul(scalar(&source, "PRAGMA page_size")?)
+            .saturating_add(1024 * 1024),
+    )?;
     let result = (|| {
         source
             .execute(
@@ -50,7 +121,16 @@ pub fn initialize(target: &Path) -> Result<(), String> {
                 return Err("Source changed during migration".into());
             }
         }
-        copy.execute_batch("INSERT INTO chunks_fts(chunks_fts,rank) VALUES('integrity-check',1); PRAGMA user_version=3;").map_err(|e|e.to_string())?;
+        if sample(&source)? != sample(&copy)? || scalar(&source, "PRAGMA data_version")? != version
+        {
+            return Err("Source changed during migration. Close older instances and retry.".into());
+        }
+        copy.execute_batch("PRAGMA journal_mode=DELETE;
+            BEGIN IMMEDIATE;
+            INSERT INTO chunks_fts(chunks_fts,rank) VALUES('integrity-check',1);
+            CREATE TABLE migration_journal(version INTEGER PRIMARY KEY, documents INTEGER, chunks INTEGER);
+            INSERT INTO migration_journal SELECT 3,(SELECT count(*) FROM documents),(SELECT count(*) FROM chunks);
+            PRAGMA user_version=3; COMMIT;").map_err(|e|e.to_string())?;
         drop(copy);
         std::fs::rename(&staging, target).map_err(|e| e.to_string())
     })();
@@ -73,22 +153,41 @@ impl VectorStore {
         if scope.is_empty() {
             return Err("SourceUnavailable: select documents".into());
         }
-        let docs = self
-            .list_documents()
+        let column = if paths { "d.source_path" } else { "d.id" };
+        let db = self.open().map_err(|e| format!("IndexError: {e}"))?;
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT d.id,d.source_path,d.document_name,d.chunk_count,
+            d.char_count,d.embedding_model,d.updated_at,0,r.revision,r.partial FROM documents d
+            LEFT JOIN revisions r ON r.document_id=d.id WHERE {column}=?1"
+            ))
             .map_err(|e| format!("IndexError: {e}"))?;
+        let mut seen = std::collections::HashSet::new();
         scope
             .iter()
+            .filter(|k| seen.insert(*k))
             .map(|key| {
-                let doc = docs
-                    .iter()
-                    .find(|d| if paths { &d.path == key } else { &d.id == key })
-                    .ok_or_else(|| format!("SourceUnavailable: reimport {key}"))?;
+                let doc = stmt
+                    .query_row([key], Self::document_row)
+                    .map_err(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => {
+                            format!("SourceUnavailable: reimport {key}")
+                        }
+                        _ => format!("IndexError: {e}"),
+                    })?;
                 let stale = || format!("SourceUnavailable: refresh {}", doc.name);
                 let revision = doc.revision_id.as_deref().ok_or_else(stale)?;
-                if !revision.ends_with(&digest(&doc.path).map_err(|_| stale())?) {
+                let hash = digest_with(&doc.path, self.cancel.as_ref()).map_err(|e| {
+                    if e == "Cancelled" {
+                        e
+                    } else {
+                        stale()
+                    }
+                })?;
+                if !revision.ends_with(&hash) {
                     return Err(stale());
                 }
-                Ok(doc.clone())
+                Ok(doc)
             })
             .collect()
     }
@@ -172,6 +271,49 @@ fn read(db: &Connection, doc: &IndexedDocument, id: &str) -> Result<Evidence, St
 mod tests {
     use super::*;
     use crate::services::index_jobs::Publication;
+    #[test]
+    fn failed_copy_retries_without_overwriting_legacy_or_newer_versions() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("vectors.db");
+        let target = dir.join("workspace-v3.db");
+        std::fs::write(&legacy, b"corrupt").unwrap();
+        assert!(initialize(&target).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"corrupt");
+        std::fs::remove_file(&legacy).unwrap();
+        let old = VectorStore::new(legacy);
+        let handle = old.open().unwrap();
+        old.upsert_document("doc", "doc", 0, None, &[]).unwrap();
+        let staging = target.with_extension("db.migrating");
+        std::fs::write(&staging, "interrupted").unwrap();
+        let db = VectorStore::new(target.clone());
+        assert_eq!(db.list_documents().unwrap().len(), 1);
+        assert!(!staging.exists());
+        assert_eq!(scalar(&handle, "PRAGMA user_version").unwrap(), 0);
+        assert_eq!(
+            scalar(
+                &db.open().unwrap(),
+                "SELECT documents FROM migration_journal"
+            )
+            .unwrap(),
+            1
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        assert!(db.clone().cancellable(token).open().is_err());
+        db.open()
+            .unwrap()
+            .pragma_update(None, "user_version", 4)
+            .unwrap();
+        assert!(db.open().is_err());
+        assert_eq!(
+            scalar(&Connection::open(target).unwrap(), "PRAGMA user_version").unwrap(),
+            4
+        );
+        drop(handle);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn snapshot_reentry_exact_unicode_and_stale_revisions() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

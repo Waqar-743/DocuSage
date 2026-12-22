@@ -21,6 +21,16 @@ pub struct SearchRow {
     pub text: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceHealth {
+    pub documents: usize,
+    pub legacy_documents: usize,
+    pub chats: usize,
+    pub messages: usize,
+    pub legacy_store_present: bool,
+}
+
 fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS chat_state(id INTEGER PRIMARY KEY,metadata TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,position INTEGER NOT NULL,record TEXT NOT NULL);
@@ -40,6 +50,77 @@ fn sql(e: rusqlite::Error) -> String {
     format!("Workspace: {e}")
 }
 impl VectorStore {
+    pub fn health(&self, rebuild: bool) -> Result<WorkspaceHealth, String> {
+        let mut db = self.open()?;
+        schema(&db).map_err(sql)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let check: String = tx
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(sql)?;
+        let count = |query: &str| {
+            tx.query_row(query, [], |r| r.get::<_, usize>(0))
+                .map_err(sql)
+        };
+        if check!="ok" || count("SELECT count(*) FROM pragma_foreign_key_check")? != 0 ||
+            count("SELECT count(*) FROM documents d WHERE d.chunk_count<>(SELECT count(*) FROM chunks c WHERE c.document_id=d.id)")? != 0 ||
+            count("SELECT count(*) FROM chunks c JOIN revisions r ON r.document_id=c.document_id LEFT JOIN spans s ON s.chunk_id=c.id WHERE s.id IS NULL OR s.id<>c.document_id||':'||r.revision||':'||c.chunk_index")? != 0 {
+            return Err("Workspace integrity failed. Export your data before recovery.".into());
+        }
+        for table in ["chunks_fts", "messages_fts"] {
+            if rebuild {
+                tx.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('rebuild')"))
+                    .map_err(sql)?;
+            }
+            tx.execute_batch(&format!(
+                "INSERT INTO {table}({table},rank) VALUES('integrity-check',1)"
+            ))
+            .map_err(sql)?;
+        }
+        let result=WorkspaceHealth {
+            documents:count("SELECT count(*) FROM documents")?,
+            legacy_documents:count("SELECT count(*) FROM documents d LEFT JOIN revisions r ON r.document_id=d.id WHERE r.document_id IS NULL")?,
+            chats:count("SELECT count(*) FROM chats")?,
+            messages:count("SELECT count(*) FROM messages")?,
+            legacy_store_present:self.db_path().with_file_name("vectors.db").try_exists().map_err(|e|e.to_string())?,
+        };
+        tx.commit().map_err(sql)?;
+        Ok(result)
+    }
+
+    pub fn history_page(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        before: Option<usize>,
+    ) -> Result<Vec<SearchRow>, String> {
+        let db = self.open()?;
+        schema(&db).map_err(sql)?;
+        let mut stmt = db
+            .prepare(
+                "SELECT position,text FROM messages WHERE chat_id=?1 AND branch_id=?2
+            AND position<?3 ORDER BY position DESC LIMIT 50",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(
+                params![chat_id, branch_id, before.unwrap_or(i64::MAX as usize)],
+                |r| {
+                    Ok(SearchRow {
+                        chat_id: chat_id.into(),
+                        branch_id: branch_id.into(),
+                        position: r.get(0)?,
+                        text: r.get(1)?,
+                    })
+                },
+            )
+            .map_err(sql)?;
+        let mut page = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+        page.reverse();
+        Ok(page)
+    }
+
     pub fn checkpoint(&self, patch: Checkpoint) -> Result<(), String> {
         let mut db = self.open()?;
         schema(&db).map_err(sql)?;
@@ -63,9 +144,13 @@ impl VectorStore {
             [],
         )
         .map_err(sql)?;
+        let mut changed = std::collections::HashSet::new();
         for chat in patch.chats {
             let id = chat["id"].as_str().ok_or("Invalid chat")?;
-            if !patch.ordered_ids.iter().any(|k| k == id) {
+            if id.is_empty()
+                || !changed.insert(id.to_owned())
+                || !patch.ordered_ids.iter().any(|k| k == id)
+            {
                 return Err("Unexpected chat".into());
             }
             tx.execute("DELETE FROM chats WHERE id=?1", [id])
@@ -83,15 +168,20 @@ impl VectorStore {
             let mut branches = std::collections::HashSet::new();
             for branch in chat["branches"].as_array().ok_or("Missing branches")? {
                 let branch_id = branch["id"].as_str().ok_or("Invalid branch")?;
-                if !branches.insert(branch_id) {
+                if branch_id.is_empty() || !branches.insert(branch_id) {
                     return Err("Duplicate branch".into());
                 }
+                let mut ids = std::collections::HashSet::new();
                 for (i, message) in branch["messages"]
                     .as_array()
                     .ok_or("Missing messages")?
                     .iter()
                     .enumerate()
                 {
+                    let id_key = message["id"].as_str().ok_or("Invalid message ID")?;
+                    if id_key.is_empty() || !ids.insert(id_key) {
+                        return Err("Duplicate message in branch".into());
+                    }
                     insert
                         .execute(params![
                             id,
@@ -195,5 +285,32 @@ fn draft_patch_and_rollback_preserve_branch_membership() {
     assert_eq!(state["chats"][0], chat);
     assert_eq!(state["drafts"]["a"], "second");
     assert_eq!(db.search_history("needle", 0).unwrap().len(), 2);
+    assert_eq!(db.health(false).unwrap().messages, 2);
+    db.open()
+        .unwrap()
+        .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")
+        .unwrap();
+    assert!(db.health(false).is_err());
+    assert_eq!(db.health(true).unwrap().chats, 1);
+    assert_eq!(db.search_history("needle", 0).unwrap().len(), 2);
+    assert!(db
+        .checkpoint(patch(vec![chat.clone(), chat.clone()], "lost"))
+        .is_err());
+    let mut large = chat;
+    large["branches"][0]["messages"] = Value::Array(
+        (0..10000)
+            .map(|n| json!({"id":n.to_string(),"text":"body"}))
+            .collect(),
+    );
+    db.checkpoint(patch(vec![large], "large")).unwrap();
+    let recent = db.history_page("a", "main", None).unwrap();
+    assert_eq!(recent.len(), 50);
+    assert_eq!(recent[0].position, 9950);
+    assert_eq!(
+        db.history_page("a", "main", Some(9950)).unwrap()[49].position,
+        9949
+    );
+    assert_eq!(db.history_page("a", "copy", None).unwrap().len(), 1);
+    assert!(db.history_page("a", "main", Some(0)).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }

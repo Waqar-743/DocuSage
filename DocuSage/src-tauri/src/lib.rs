@@ -231,6 +231,7 @@ pub fn run() {
             commands::stop_chat,
             commands::get_allowed_extensions,
             commands::checkpoint_chats,commands::recover_chats,commands::search_history,
+            commands::workspace_health,commands::history_page,
             commands::compare_documents,commands::search_passages,commands::read_evidence,
             commands::control_index_job,commands::ingest_document,
             commands::delete_document,

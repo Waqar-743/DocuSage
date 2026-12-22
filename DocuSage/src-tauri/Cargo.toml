@@ -32,7 +32,7 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "1"
 
-rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "hooks"] }
 pdf-extract = "0.10"
 dotenv = "0.15"
 dirs = "6.0"
@@ -61,6 +61,7 @@ strip = true
 incremental = false
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

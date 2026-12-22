@@ -6,9 +6,9 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 | --- | --- | --- |
 | 1A | Scoped displacement, invalid FTS, budget, stale revision, PDF fixtures, opt-in stage and submit-to-paint opportunity timers. | Actual first focus and painted UI, pre-change A/B runs, locked 200-question set and independent grading remain open. |
 | 1B | Lexical overlay and migration notice, native grants, single-use preview, endpoint-bound credentials, offline policy, interrupted streams and backup quarantine. Preview uses indexed fixtures, enabled profiles and cancellable waits. | Packaged network trace and full provider matrix. Frontend owner must correct excerpts-only website claims. |
-| 1C | Authorized candidates, typed misses, atomic replacement, job revocation and multi-chat detach (e511c65, deba4fd). | Check scaling, preview deletion impact and purge all retained reference types. |
+| 1C | Authorized candidates, typed misses, atomic replacement, job revocation, impact preview, multi-chat detach and optional purge including comparison evidence. | UI owner must present affected records and confirm the requested removal scope. |
 | 1D | Guarded downloads and removal, CSP, manual updater, signed manifest verification and website CI assertion. | Privacy check fails in index.html, src/marketing/data.ts and src/marketing/PrivacyVault.tsx. Fix before publishing. Release build, installer upgrade and interruption rehearsal, signed staging and real GGUF smoke test pending. |
-| 2 | Side-by-side SQLite copy, exact spans, partial pages, saved sets, cooperative imports, search and reader. Opt-in chat checkpoint and FTS (5c65229). | Strengthen migration, recovery, paging and revision handling. WebView stays authoritative until crash, downgrade, space and recovery tests pass. UI owner covers repair, relink, keyboard and painted search. |
+| 2 | Side-by-side SQLite copy with Windows space check, journal, sample hashes and version guard. Integrity and FTS rebuild API, backup validation, opt-in checkpoints and 50-row branch pages. Exact spans, partial pages, saved sets, 64 MiB cache cap, unchanged refresh shortcut, bounded search, cancellation during SQL and hashing. | WebView stays authoritative pending forced power-loss, disk-full and downgrade tests. No automatic legacy cleanup, durable job resumption or authoritative SQLite cutover. UI owner covers repair, relink, keyboard and painted search. |
 | 3 | Rendered prompt limit, scoped excerpts, aliases, stream sequence, load and idle deadlines (36c752d, 993ce7c). | Turn boundaries, citation validation, exact budgeting and stop tests. CPU profile, low-memory eviction, startup, themes, keyboard and 100-cycle qualification remain open. |
 | 4 | Test-only encoder parity and bounded vector ranking (daedf20). | Keep lexical only. No qualified encoder, persistent enrichment, hybrid gain or memory result. |
 | 5 | Independent revision-pinned columns, save and Markdown export (bc6f5fc). Synthetic 50-pair identity check. | Improve pairing and retention. Human grading of supported clauses is outstanding. Keep generated verdicts off. |
@@ -22,6 +22,8 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 - Reference machines, independent reviewers and any paid provider credentials for live qualification. Synthetic tests use no real user documents or keys.
 
 ## Measurement log
+
+The debug and release custom-protocol suites both passed 53 tests with four ignored after updating native dependencies. Coverage includes interrupted staging, WAL copy, invalid future schema, FTS repair, 10k messages and shared branch prefixes. The first concurrent release attempt used a dependency graph from before the manifest edit and failed. A fresh locked run passed.
 
 Local Windows GNU debug diagnostics only. Earlier local logs recorded 30 clean imports per fixture with p95 of 1.355 s for 1 MiB text and 3.087 s for 50 text PDF pages. The prior scoped runner recorded p95 of 27.35 ms at 10k chunks and 118.17 ms at 100k for 500 eligible rows. These are backend timings on this machine, without the WebView.
 

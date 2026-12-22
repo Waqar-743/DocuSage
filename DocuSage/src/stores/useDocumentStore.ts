@@ -16,6 +16,7 @@ let activeSearch: string | undefined;
 let readerGeneration = 0;
 let compareGeneration = 0;
 type DocumentState = {
+  removalImpact: (path:string) => {chatIds:string[]; setIds:string[]; revisionIds:string[]; retainedSpans:number};
   indexJobs: Record<string,IndexProgress>;
   controlIndexJob: (path:string, action:IndexAction) => Promise<void>;
   compareDocuments: (leftId:string, rightId:string, question:string) => Promise<void>;
@@ -45,7 +46,7 @@ type DocumentState = {
   hydrateDocuments: () => Promise<void>;
   refreshDocuments: () => Promise<void>;
   ingestFile: (filePath: string) => Promise<IndexedDocument | null>;
-  removeDocument: (filePath: string) => Promise<void>;
+  removeDocument: (filePath: string, options?:{purgeEvidence?:boolean}) => Promise<void>;
   recordTelemetry: (telemetry: ContextTelemetry) => void;
 };
 
@@ -208,11 +209,36 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     }
   },
 
-  removeDocument: async (filePath) => {
+  removalImpact: path => {
+    const doc = get().documents.find(d=>d.path===path);
+    if (!doc) throw Error('SourceUnavailable');
+    const revisions = new Set(doc.revisionId ? [doc.revisionId] : []);
+    const spans = new Set<string>();
+    const chatIds = useChatStore.getState().chats.filter(c=>{
+      let affected = c.attachedDocPaths.includes(path);
+      for (const b of c.branches) for (const m of b.messages) {
+        const hits = m.comparison ? [...m.comparison.left,...m.comparison.right] : [];
+        for (const ref of m.telemetry?.citations ?? []) {
+          if (ref.sourcePath===path) affected=true;
+          if (ref.cited && ref.evidence) hits.push(ref.evidence);
+        }
+        for (const hit of hits) if (hit.documentId===doc.id) {
+          affected=true;
+          revisions.add(hit.revisionId);
+          spans.add(hit.id);
+        }
+      }
+      return affected;
+    }).map(c=>c.id);
+    return {chatIds,setIds:get().sourceSets.filter(s=>s.documentIds.includes(doc.id)).map(s=>s.id),
+      revisionIds:[...revisions],retainedSpans:spans.size};
+  },
+  removeDocument: async (filePath,options) => {
     try {
       await api.deleteDocument(filePath);
-      useChatStore.getState().detachEverywhere(filePath);
       const removed = get().documents.find(d => d.path === filePath)?.id;
+      useChatStore.getState().detachEverywhere(filePath);
+      if (removed && options?.purgeEvidence) useChatStore.getState().purgeEvidence(removed);
       const sourceSets = get().sourceSets.map(s => ({...s, documentIds:s.documentIds.filter(id => id !== removed)})).filter(s => s.documentIds.length);
       get().cancelSearch();
       ++readerGeneration;
@@ -220,7 +246,8 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       set({comparison:null, comparing:false, comparisonError:null, readerError:null, searchError:null});
       set((s) => ({ documents: s.documents.filter(d => d.path !== filePath), sourceSets,
         reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));
-      localStorage.setItem(setsKey, JSON.stringify(sourceSets));
+      try { localStorage.setItem(setsKey, JSON.stringify(sourceSets)); }
+      catch { window.dispatchEvent(new Event('docusage-storage-error')); }
       useUiStore.getState().pushToast('info', 'Removed document from local SQLite index.');
     } catch (err) {
       useUiStore.getState().pushToast('error', `Failed to remove document: ${String(err)}`);
