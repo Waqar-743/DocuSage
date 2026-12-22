@@ -13,6 +13,7 @@ import {
   Palette,
   Plus,
   Search,
+  SearchCheck,
   Sparkles,
 } from 'lucide-react';
 import { APPEARANCE_OPTIONS } from '../../lib/themes';
@@ -44,6 +45,7 @@ export const CommandPalette: React.FC = () => {
   const setCompareOpen = useUiStore((s) => s.setCompareOpen);
   const setSourcesOpen = useUiStore((s) => s.setRagDebugOpen);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+  const setFilesView = useUiStore((s) => s.setFilesView);
 
   const chats = useChatStore((s) => s.chats);
   const createChat = useChatStore((s) => s.createChat);
@@ -68,6 +70,8 @@ export const CommandPalette: React.FC = () => {
       { id: 'new-chat', group: 'Actions', label: 'New chat', hint: 'Ctrl+N', icon: Plus, run: () => createChat() },
       { id: 'attach', group: 'Actions', label: 'Add files to this chat', icon: FileUp, run: () => void attachFiles() },
       { id: 'sources', group: 'Actions', label: 'Show sources', icon: BookOpenText, run: () => setSourcesOpen(true) },
+      { id: 'find', group: 'Actions', label: 'Find in files', hint: 'Ctrl+Shift+F', icon: SearchCheck, run: () => setFilesView('find') },
+      { id: 'compare-files', group: 'Actions', label: 'Compare two files', icon: Columns2, run: () => setFilesView('compare') },
       { id: 'compare', group: 'Actions', label: 'Compare models on one question', icon: Columns2, run: () => setCompareOpen(true) },
       {
         id: 'toggle-mode',
@@ -111,7 +115,7 @@ export const CommandPalette: React.FC = () => {
       ? list.filter((a) => a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) || (a.hint?.toLowerCase().includes(q) ?? false))
       : list;
     return filtered.sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group));
-  }, [attachFiles, chats, createChat, openSettings, providers, query, setActiveChat, setActiveProvider, setCompareOpen, setShortcutsOpen, setSourcesOpen, setTheme, toggleWindowMode, windowMode]);
+  }, [attachFiles, chats, createChat, openSettings, providers, query, setActiveChat, setActiveProvider, setCompareOpen, setFilesView, setShortcutsOpen, setSourcesOpen, setTheme, toggleWindowMode, windowMode]);
 
   useEffect(() => {
     listRef.current?.querySelector(`[data-idx="${selectedIdx}"]`)?.scrollIntoView({ block: 'nearest' });

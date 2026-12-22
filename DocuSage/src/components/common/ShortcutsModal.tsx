@@ -7,6 +7,7 @@ const SHORTCUTS: { keys: string[]; desc: string }[] = [
   { keys: ['Alt', 'Space'], desc: 'Show or hide the Spotlight window (change it in Settings)' },
   { keys: ['Ctrl', 'K'], desc: 'Commands: switch model, find a chat, run an action' },
   { keys: ['Ctrl', 'N'], desc: 'New chat' },
+  { keys: ['Ctrl', 'Shift', 'F'], desc: 'Find in files' },
   { keys: ['Ctrl', 'Shift', 'V'], desc: 'Paste the clipboard as a quote' },
   { keys: ['Shift', 'Enter'], desc: 'New line in a message' },
   { keys: ['Shift', '+'], desc: 'Make the window more solid' },
