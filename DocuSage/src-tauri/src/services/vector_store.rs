@@ -564,6 +564,12 @@ impl VectorStore {
                     if let Some(sim) = cosine_similarity_blob(q_vec, &blob) {
                         if sim > 0.05 {
                             vec_scored.push((id, sim));
+                            if vec_scored.len() >= fetch_k * 2 {
+                                vec_scored.sort_unstable_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+                                });
+                                vec_scored.truncate(fetch_k);
+                            }
                         }
                     }
                 }

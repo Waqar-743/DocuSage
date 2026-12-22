@@ -15,3 +15,5 @@ pub mod index_jobs;
 pub mod workspace;
 pub mod citations;
 pub mod context_budget;
+#[cfg(test)]
+mod metrics;
