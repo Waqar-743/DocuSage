@@ -1,27 +1,47 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { AlertCircle, Check, Copy, GitBranch } from 'lucide-react';
+import { explainError, passageLocation } from '../../lib/explain';
 import { useUiStore } from '../../stores/useUiStore';
 import type { ChatMessageItem } from '../../types';
+import { ComparisonTable } from '../files/ComparisonTable';
 import { LoadingDots } from '../common/LoadingDots';
 import { useTheme } from '../common/ui';
 import { ContextBadge } from './ContextBadge';
-import { Markdown } from './Markdown';
+import { Markdown, type CiteLookup } from './Markdown';
 import { SourceCitations } from './SourceCitations';
 
 type Props = {
   message: ChatMessageItem;
   compact?: boolean;
   onBranch?: (messageId: string) => void;
+  onRetry?: (messageId: string) => void;
 };
 
 /**
  * Memoized: while a reply streams only the streaming message changes
  * identity, so every other message skips re-rendering (and re-parsing markdown).
  */
-export const MessageBubble: React.FC<Props> = React.memo(({ message, compact = false, onBranch }) => {
+export const MessageBubble: React.FC<Props> = React.memo(({ message, compact = false, onBranch, onRetry }) => {
   const theme = useTheme();
   const openSources = useUiStore((s) => s.openSources);
+  const setReaderId = useUiStore((s) => s.setReaderId);
   const [copied, setCopied] = useState(false);
+
+  // Only references the backend confirmed as quoted become links.
+  const sources = message.telemetry;
+  const cite = useCallback<CiteLookup>(
+    (alias) => {
+      const index = sources?.citations.findIndex((c) => c.alias === alias && c.cited) ?? -1;
+      const hit = sources?.citations[index];
+      if (!sources || !hit) return null;
+      const where = hit.evidence ? passageLocation(hit.evidence) : '';
+      return {
+        label: where ? `${hit.documentName}, ${where.toLowerCase()}` : hit.documentName,
+        open: () => (compact && hit.evidence ? setReaderId(hit.evidence.id) : openSources(sources.requestId, index)),
+      };
+    },
+    [compact, openSources, setReaderId, sources],
+  );
 
   const isUser = message.sender === 'user';
 
@@ -73,6 +93,16 @@ export const MessageBubble: React.FC<Props> = React.memo(({ message, compact = f
   }
 
   const telemetry = message.telemetry;
+  if (message.comparison) {
+    return (
+      <div className="ds-message min-w-0">
+        <p className={`mb-2 text-xs font-medium ${theme.textMuted}`}>File comparison</p>
+        <ComparisonTable data={message.comparison} compact={compact} />
+      </div>
+    );
+  }
+
+  const problem = message.isError ? explainError(message.text) : null;
   return (
     <div className="ds-message group min-w-0">
       {(message.providerLabel || (telemetry && telemetry.mode !== 'none')) && (
@@ -87,10 +117,22 @@ export const MessageBubble: React.FC<Props> = React.memo(({ message, compact = f
         </div>
       )}
 
-      {message.isError ? (
-        <div className={`flex items-start gap-2 text-[13px] rounded-lg px-3.5 py-2.5 ${theme.dangerSoft}`}>
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span className="whitespace-pre-wrap">{message.text}</span>
+      {problem ? (
+        <div
+          className={`flex items-start gap-2 text-[13px] rounded-lg px-3.5 py-2.5 ${
+            problem.kind === 'cancelled' ? `border ${theme.border}` : theme.dangerSoft
+          }`}
+        >
+          {problem.kind === 'problem' && <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />}
+          <div className="min-w-0">
+            <p className="font-medium">{problem.title}</p>
+            <p className="mt-0.5 leading-relaxed whitespace-pre-wrap break-words">{problem.detail}</p>
+            {onRetry && (
+              <button type="button" onClick={() => onRetry(message.id)} className="mt-1.5 font-medium underline underline-offset-2">
+                Edit and ask again
+              </button>
+            )}
+          </div>
         </div>
       ) : message.isStreaming && !message.text ? (
         <div className="flex items-center gap-2 py-1.5 text-xs">
@@ -98,10 +140,13 @@ export const MessageBubble: React.FC<Props> = React.memo(({ message, compact = f
           <span className={theme.textMuted}>{telemetry && telemetry.mode !== 'none' ? 'Reading your files' : 'Thinking'}</span>
         </div>
       ) : (
-        <Markdown content={message.text} />
+        <Markdown content={message.text} cite={cite} />
       )}
 
-      {telemetry && telemetry.citations.length > 0 && !message.isError && (
+      {message.interrupted && !message.isError && (
+        <p className={`mt-2 text-xs ${theme.textMuted}`}>Stopped early. This answer is incomplete.</p>
+      )}
+      {telemetry && telemetry.citations.length > 0 && !message.isError && !message.isStreaming && (
         <SourceCitations telemetry={telemetry} compact={compact} />
       )}
       {actions}

@@ -44,6 +44,15 @@ export const MessageList: React.FC<Props> = ({
   onBranchRef.current = onBranch;
   const stableBranch = useCallback((id: string) => onBranchRef.current?.(id), []);
 
+  const retry = useCallback((botId: string) => {
+    const chat = useChatStore.getState();
+    const list = chat.getActiveBranch().messages;
+    const at = list.findIndex((m) => m.id === botId);
+    const question = list.slice(0, at).reverse().find((m) => m.sender === 'user');
+    if (question) chat.setDraft(chat.activeChatId, question.text);
+    document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.focus();
+  }, []);
+
   const lastText = messages[messages.length - 1]?.text;
   const firstId = messages[0]?.id;
 
@@ -98,6 +107,7 @@ export const MessageList: React.FC<Props> = ({
               message={msg}
               compact={compact}
               onBranch={onBranch ? stableBranch : undefined}
+              onRetry={retry}
             />
           ))}
         </div>
@@ -198,7 +208,7 @@ const EmptyState: React.FC<{
         </p>
         {body}
 
-        {!route.ready && (
+        {!route.ready && !route.blocked && (
           <div className={`mt-5 ${card} px-3.5 py-3`}>
             <p className="text-[13px] font-medium">No AI model is set up yet</p>
             <p className={`mt-0.5 text-xs leading-relaxed ${theme.textMuted}`}>

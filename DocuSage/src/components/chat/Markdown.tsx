@@ -5,9 +5,12 @@ import { highlightCodeLine, parseMarkdownBlocks } from '../../lib/markdown';
 import { THEMES, type ThemeTokens } from '../../lib/themes';
 import { useUiStore } from '../../stores/useUiStore';
 
-function renderInline(text: string, theme: ThemeTokens): React.ReactNode[] {
+/** Opens the passage behind a reference such as [E1]; null when it is not a confirmed source. */
+export type CiteLookup = (alias: string) => { label: string; open: () => void } | null;
+
+function renderInline(text: string, theme: ThemeTokens, cite?: CiteLookup): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const regex = /(\[Source:[^\]]+\]|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|(?<!\w)_[^_]+_(?!\w))/g;
+  const regex = /(\[Source:[^\]]+\]|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\[E\d+\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|(?<!\w)_[^_]+_(?!\w))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -25,6 +28,25 @@ function renderInline(text: string, theme: ThemeTokens): React.ReactNode[] {
         >
           {token.slice(1, -1)}
         </span>,
+      );
+    } else if (/^\[E\d+\]$/.test(token)) {
+      const alias = token.slice(1, -1);
+      const source = cite?.(alias);
+      parts.push(
+        source ? (
+          <button
+            key={key++}
+            type="button"
+            onClick={source.open}
+            title={source.label}
+            aria-label={`Source ${alias.slice(1)}: ${source.label}`}
+            className={`mx-0.5 px-1 rounded border-b-2 text-[11.5px] font-medium align-baseline ${theme.marker}`}
+          >
+            {alias.slice(1)}
+          </button>
+        ) : (
+          token
+        ),
       );
     } else if (token.startsWith('[')) {
       const split = token.lastIndexOf('](');
@@ -137,7 +159,7 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   );
 }
 
-export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) => {
+export const Markdown: React.FC<{ content: string; cite?: CiteLookup }> = React.memo(({ content, cite }) => {
   const theme = useUiStore((s) => THEMES[s.theme]);
   const blocks = parseMarkdownBlocks(content);
   if (blocks.length === 0) {
@@ -159,7 +181,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
                 : 'text-[14px] font-semibold mt-2.5';
             return (
               <div key={idx} className={cls}>
-                {renderInline(block.text, theme)}
+                {renderInline(block.text, theme, cite)}
               </div>
             );
           }
@@ -170,7 +192,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
                 className={`ds-passage border-l-2 pl-3 py-1 space-y-1 ${theme.marker}`}
               >
                 {block.lines.map((l, i) => (
-                  <p key={i}>{renderInline(l, theme)}</p>
+                  <p key={i}>{renderInline(l, theme, cite)}</p>
                 ))}
               </blockquote>
             );
@@ -178,7 +200,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
             return (
               <ul key={idx} className="list-disc pl-5 space-y-1">
                 {block.items.map((item, i) => (
-                  <li key={i}>{renderInline(item, theme)}</li>
+                  <li key={i}>{renderInline(item, theme, cite)}</li>
                 ))}
               </ul>
             );
@@ -186,7 +208,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
             return (
               <ol key={idx} className="list-decimal pl-5 space-y-1">
                 {block.items.map((item, i) => (
-                  <li key={i}>{renderInline(item, theme)}</li>
+                  <li key={i}>{renderInline(item, theme, cite)}</li>
                 ))}
               </ol>
             );
@@ -198,7 +220,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
                     <tr>
                       {block.header.map((cell, i) => (
                         <th key={i} className="px-3 py-2 font-semibold align-bottom">
-                          {renderInline(cell, theme)}
+                          {renderInline(cell, theme, cite)}
                         </th>
                       ))}
                     </tr>
@@ -208,7 +230,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
                       <tr key={r} className={`border-t ${theme.border}`}>
                         {row.map((cell, i) => (
                           <td key={i} className="px-3 py-2 align-top">
-                            {renderInline(cell, theme)}
+                            {renderInline(cell, theme, cite)}
                           </td>
                         ))}
                       </tr>
@@ -222,7 +244,7 @@ export const Markdown: React.FC<{ content: string }> = React.memo(({ content }) 
           case 'paragraph':
             return (
               <p key={idx} className="whitespace-pre-wrap">
-                {renderInline(block.text, theme)}
+                {renderInline(block.text, theme, cite)}
               </p>
             );
         }
