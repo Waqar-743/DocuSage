@@ -77,7 +77,7 @@ export const SettingsModal: React.FC = () => {
   const tab = useUiStore((s) => s.settingsTab);
   const setTab = useUiStore((s) => s.setSettingsTab);
   const theme = useTheme();
-  const updateAvailable = useUpdateStore((s) => s.status === 'available' || s.status === 'ready');
+  const updateAvailable = useUpdateStore((s) => s.status === 'available');
   const contentRef = useRef<HTMLDivElement | null>(null);
 
   // Each tab starts at the top instead of inheriting the previous scroll offset.
