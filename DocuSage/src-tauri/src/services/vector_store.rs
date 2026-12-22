@@ -524,9 +524,28 @@ impl VectorStore {
         let fetch_k = (top_k * 4).max(20);
         let mut fts_ranks = Vec::<i64>::new();
         if let Some(fts_query) = sanitize_fts_query(query) {
-            // FTS5 understands rowid ranges. A small scope should not scan every
-            // posting in the library. The document join still enforces authority.
-            let sql = if source_paths.is_some_and(|p| p.len() <= 16) {
+            // Even a rowid bound leaves BM25 reading corpus-wide term
+            // frequencies. For bounded scopes build only the selected postings
+            // and use scope-local statistics. Keep large scopes on disk.
+            let small = source_paths.is_some_and(|p| p.len() <= 16);
+            let bounded = small && conn.query_row(
+                "SELECT COALESCE(sum(d.chunk_count),0)<=1000 AND COALESCE(sum(d.char_count),0)<=1250000
+                 FROM allowed_docs a CROSS JOIN documents d ON d.id=a.id",
+                [],|r|r.get::<_,bool>(0)).map_err(sql_error)?;
+            let sql = if bounded {
+                conn.prepare("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 LIMIT 0")
+                    .map_err(sql_error)?;
+                conn.execute_batch(
+                    "CREATE VIRTUAL TABLE temp.scope_fts USING fts5(
+                    content,document_name,content='',tokenize='porter unicode61');
+                    INSERT INTO scope_fts(rowid,content,document_name)
+                    SELECT c.id,c.content,c.document_name FROM allowed_docs a
+                    CROSS JOIN chunks c ON c.document_id=a.id ORDER BY c.id;",
+                )
+                .map_err(sql_error)?;
+                "SELECT rowid FROM scope_fts WHERE scope_fts MATCH ?1
+                 ORDER BY bm25(scope_fts), rowid LIMIT ?2"
+            } else if small {
                 "SELECT c.id FROM chunks_fts CROSS JOIN chunks c ON c.id=chunks_fts.rowid
                 JOIN allowed_docs a ON a.id=c.document_id
                 WHERE chunks_fts MATCH ?1 AND chunks_fts.rowid BETWEEN

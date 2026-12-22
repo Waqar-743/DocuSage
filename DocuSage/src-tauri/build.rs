@@ -12,6 +12,6 @@ fn main() {
         // The import of TaskDialogIndirect requires Common Controls v6. GNU ld
         // can otherwise discard Tauri's resource object from the test executable.
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        println!("cargo:rustc-link-arg={}",out.join("libresource.a").display());
+        println!("cargo:rustc-link-search=native={}", out.display());
     }
 }

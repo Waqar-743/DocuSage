@@ -1,3 +1,9 @@
+// Tauri already injects the manifest into binaries. Add it separately only
+// to the library test executable so Common Controls v6 is available there.
+#[cfg(all(test, target_os = "windows", target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "-bundle")]
+extern "C" {}
+
 pub mod assistant;
 pub mod commands;
 pub mod error;

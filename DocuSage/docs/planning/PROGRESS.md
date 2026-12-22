@@ -1,0 +1,28 @@
+# DocuSage v3 progress
+
+Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb. Windows 11 x64, 8 GB, CPU and English are the primary targets. Windows 10 remains in scope. A passing unit suite does not qualify an installer or a model.
+
+| Phase | In place | Gaps and release checks |
+| --- | --- | --- |
+| 1A | Scoped displacement, invalid FTS, budget, stale revision, local PDF and load fixtures (6de587c, daedf20, 078f4bb). | Per-stage and paint timing, pre-change A/B runs, locked 200-question set and independent grading remain open. |
+| 1B | Lexical overlay, native grants, single-use preview, endpoint-bound credentials, offline policy, interrupted streams and backup quarantine (327d57b through df953a6). | Browser parity, migration notice, packaged network trace and full provider matrix. Frontend owner must correct excerpts-only website claims. |
+| 1C | Authorized candidates, typed misses, atomic replacement, job revocation and multi-chat detach (e511c65, deba4fd). | Check scaling, preview deletion impact and purge all retained reference types. |
+| 1D | Guarded downloads and removal, CSP, manual updater, signed manifest verification (bec8147, 0b2afc2). | Website privacy regression, release build, installer upgrade and interruption rehearsal, signed staging and real GGUF smoke test. |
+| 2 | Side-by-side SQLite copy, exact spans, partial pages, saved sets, cooperative imports, search and reader. Opt-in chat checkpoint and FTS (5c65229). | Strengthen migration, recovery, paging and revision handling. WebView stays authoritative until crash, downgrade, space and recovery tests pass. UI owner covers repair, relink, keyboard and painted search. |
+| 3 | Rendered prompt limit, scoped excerpts, aliases, stream sequence, load and idle deadlines (36c752d, 993ce7c). | Turn boundaries, citation validation, exact budgeting and stop tests. CPU profile, low-memory eviction, startup, themes, keyboard and 100-cycle qualification remain open. |
+| 4 | Test-only encoder parity and bounded vector ranking (daedf20). | Keep lexical only. No qualified encoder, persistent enrichment, hybrid gain or memory result. |
+| 5 | Independent revision-pinned columns, save and Markdown export (bc6f5fc). Synthetic 50-pair identity check. | Improve pairing and retention. Human grading of supported clauses is outstanding. Keep generated verdicts off. |
+| 6 | Low-coverage detection, external OCR guidance and test-only page helper (3a07cc6). | Validate artifacts and page geometry. No pack installation, searchable OCR revisions or 30-page quality result. |
+
+## Needs owner
+
+- Production signing custody, recovery, release approval and repository licence. Manual downloads only until qualified.
+- Reviewed GGUF digest for reference runs. Reviewed English encoder, redistribution permission, digest and reference vectors for Phase 4.
+- Confirm OCR demand and supply reviewed PDFium helper, Tesseract, English data, redistribution terms and representative scan fixtures for Phase 6.
+- Reference machines, independent reviewers and any paid provider credentials for live qualification. Synthetic tests use no real user documents or keys.
+
+## Measurement log
+
+Local Windows GNU debug diagnostics only. Earlier local logs recorded 30 clean imports per fixture with p95 of 1.355 s for 1 MiB text and 3.087 s for 50 text PDF pages. The prior scoped runner recorded p95 of 27.35 ms at 10k chunks and 118.17 ms at 100k for 500 eligible rows. These are backend timings on this machine, without the WebView.
+
+With scope-local BM25 for up to 16 sources, 1,000 chunks and 1.25M source characters, the debug Rust harness measured 13.31 ms and 25.95 ms respectively (100 warm runs each, 1.95×). The small-scope path retokenizes selected text. Larger scopes retain the on-disk index. The earlier harness was a separate build, so this is not a paired speedup estimate. The GNU test manifest fix removed duplicate resource warnings. Rust 51 passed, 4 ignored. TypeScript and 18 Vitest tests passed.
