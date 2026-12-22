@@ -97,7 +97,7 @@ fn vector_store_for(app: &tauri::AppHandle) -> Result<VectorStore, String> {
 }
 
 use crate::providers::AiProviderConfig;
-use crate::services::ai_client::{effective_base_url, effective_model};
+use crate::services::ai_client::{chat_payload, effective_model, Payload};
 use crate::services::context_engine::PreparedContext;
 
 #[derive(Serialize)]
@@ -120,15 +120,56 @@ pub struct Pending {
     until: std::time::Instant,
 }
 
-fn fingerprint(
+fn render(
     provider: &AiProviderConfig,
     req: &ChatSendRequest,
     context: &PreparedContext,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Payload, Vec<u8>), String> {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(&(provider, req, &context.system_prompt, &context.telemetry))
-        .map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(bytes).to_vec())
+    let payload = chat_payload(
+        provider,
+        req.model_override.as_deref(),
+        &context.system_prompt,
+        &req.history,
+        &req.prompt,
+        !req.attached_paths.is_empty(),
+    )?;
+    let mut digest = Sha256::new();
+    digest.update(
+        serde_json::to_vec(&(provider, req, &context.telemetry, &payload.url))
+            .map_err(|e| e.to_string())?,
+    );
+    digest.update(&payload.body);
+    Ok((payload, digest.finalize().to_vec()))
+}
+
+fn take_plan(state: &AppState, id: &str) -> Result<Pending, String> {
+    state
+        .plans
+        .lock()
+        .unwrap()
+        .remove(id)
+        .ok_or_else(|| "Review expired or already used".into())
+}
+
+fn approved_payload(
+    state: &AppState,
+    provider: &AiProviderConfig,
+    req: &ChatSendRequest,
+    prepared: &PreparedContext,
+    approval: Option<(Pending, bool)>,
+) -> Result<Payload, String> {
+    state.online()?;
+    let (plan, full) = approval.ok_or("Remote review required")?;
+    let (payload, digest) = render(provider, req, prepared)?;
+    if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+        || plan.until <= std::time::Instant::now()
+        || plan.fingerprint != digest
+        || (!full && prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full)
+    {
+        return Err("Review changed or expired. Review the payload again.".into());
+    }
+    Ok(payload)
 }
 
 async fn context(
@@ -176,10 +217,14 @@ pub async fn prepare_chat(
     let handle = state.register_request(&req.request_id)?;
     let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
-    let destination = effective_base_url(&provider, None)?;
+    if provider.provider == AiProviderKind::Local {
+        return Err("Local calls use chat_send".into());
+    }
     let model = effective_model(&provider, req.model_override.as_deref())?;
     crate::services::context_budget::compact(&mut req.history, 6000);
     let prepared = context(&app, &state, &req, false).await?;
+    let (payload, fingerprint) = render(&provider, &req, &prepared)?;
+    let destination = payload.url;
     let plan_id = uuid::Uuid::new_v4().to_string();
     let mut plans = state.plans.lock().unwrap();
     plans.retain(|_, p| p.until > std::time::Instant::now() && p.req.request_id != req.request_id);
@@ -191,7 +236,7 @@ pub async fn prepare_chat(
         plan_id.clone(),
         Pending {
             generation,
-            fingerprint: fingerprint(&provider, &req, &prepared)?,
+            fingerprint,
             req: req.clone(),
             until: std::time::Instant::now() + std::time::Duration::from_secs(60),
         },
@@ -220,12 +265,7 @@ pub async fn confirm_chat(
     plan_id: String,
     approve_full: bool,
 ) -> Result<ChatSendResponse, String> {
-    let plan = state
-        .plans
-        .lock()
-        .unwrap()
-        .remove(&plan_id)
-        .ok_or("Review expired or already used")?;
+    let plan = take_plan(&state, &plan_id)?;
     execute(app, state, plan.req.clone(), Some((plan, approve_full))).await
 }
 
@@ -253,21 +293,9 @@ async fn execute(
         return Err("Provider changed or remote review required".into());
     }
     let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local)=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
-    if let Some((plan, full)) = approval {
-        state.online()?;
-        if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
-            || plan.until <= std::time::Instant::now()
-            || plan.fingerprint != fingerprint(&provider, &req, &prepared)?
-            || (!full
-                && prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full)
-        {
-            return Err("Review changed or expired. Review the payload again.".into());
-        }
-    }
     if handle.token.is_cancelled() {
         return Err("Cancelled".into());
     }
-    let api_key = api_key_for(&provider)?;
     if is_local && !state.local_runtime.is_chat_loaded().await {
         // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
         let load = tokio::select! {
@@ -308,17 +336,15 @@ async fn execute(
             )
             .await?
     } else {
+        let payload = approved_payload(&state, &provider, &req, &prepared, approval)?;
+        let api_key = api_key_for(&provider)?;
+        state.online()?;
         stream_chat_completion(
             &mut events,
             &state.http,
             &provider,
             &api_key,
-            None,
-            req.model_override.as_deref(),
-            &prepared.system_prompt,
-            &req.history,
-            &req.prompt,
-            grounded,
+            payload,
             handle.token.clone(),
         )
         .await?
@@ -1787,4 +1813,101 @@ pub async fn search_history(
     tokio::task::spawn_blocking(move || store.search_history(&query, offset))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[test]
+fn remote_dispatch_requires_the_reviewed_bytes_once() {
+    use crate::services::context_engine::ContextMode;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let state = AppState::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    let mut provider = AiProviderConfig {
+        id: "fake".into(),
+        name: "fake".into(),
+        provider: AiProviderKind::OpenAi,
+        enabled: true,
+        base_url: Some("https://first.example/v1".into()),
+        model: Some("fake".into()),
+        organization: None,
+        project: None,
+        timeout_secs: 10,
+        temperature: 0.2,
+        api_key_set: true,
+        options: serde_json::json!({}),
+    };
+    let req = ChatSendRequest {
+        request_id: "test".into(),
+        provider_id: Some("fake".into()),
+        attached_paths: vec!["fixture".into()],
+        model_override: None,
+        history: vec![ChatMessage {
+            sender: "user".into(),
+            text: "history-marker".into(),
+        }],
+        prompt: "question-marker".into(),
+    };
+    let mut context = PreparedContext {
+        telemetry: ContextTelemetry {
+            request_id: "test".into(),
+            mode: ContextMode::Full,
+            estimated_tokens: 10,
+            total_chars: 22,
+            document_count: 1,
+            citations: vec![],
+        },
+        system_prompt: "chunk-marker".into(),
+    };
+    let (expected, fingerprint) = render(&provider, &req, &context).unwrap();
+    let pending = || Pending {
+        req: req.clone(),
+        fingerprint: fingerprint.clone(),
+        generation: 0,
+        until: Instant::now() + Duration::from_secs(60),
+    };
+    let mut attempts = Vec::new();
+    let mut fake = |p: &AiProviderConfig,
+                    c: &PreparedContext,
+                    approval: Option<(Pending, bool)>|
+     -> Result<(), String> {
+        let payload = approved_payload(&state, p, &req, c, approval)?;
+        attempts.push((payload.url, payload.body, "sentinel-key"));
+        Ok(())
+    };
+    assert!(fake(&provider, &context, None).is_err());
+    assert!(fake(&provider, &context, Some((pending(), false))).is_err());
+    let expired = Pending {
+        until: Instant::now(),
+        ..pending()
+    };
+    assert!(fake(&provider, &context, Some((expired, true))).is_err());
+    state.offline.store(true, Ordering::SeqCst);
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    state.offline.store(false, Ordering::SeqCst);
+    context.system_prompt.push('!');
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    context.system_prompt.pop();
+    provider.base_url = Some("https://second.example/v1".into());
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    provider.base_url = Some("https://first.example/v1".into());
+    state.plans.lock().unwrap().insert("once".into(), pending());
+    fake(
+        &provider,
+        &context,
+        Some((take_plan(&state, "once").unwrap(), true)),
+    )
+    .unwrap();
+    assert!(take_plan(&state, "once").is_err());
+    state.invalidate_plans();
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    assert_eq!(
+        attempts,
+        vec![(expected.url, expected.body, "sentinel-key")]
+    );
+    let body = String::from_utf8_lossy(&attempts[0].1);
+    assert!(
+        body.contains("chunk-marker")
+            && body.contains("question-marker")
+            && body.contains("history-marker")
+    );
+    assert!(!body.contains("sentinel-key"));
 }

@@ -285,23 +285,20 @@ pub fn effective_model(
         .ok_or_else(|| "Model is required for this provider.".to_string())
 }
 
-/// Stream a chat completion from ANY configured provider with instant `CancellationToken` support.
-/// Emits `chat-token` events progressively and returns the accumulated reply.
-#[allow(clippy::too_many_arguments)]
-pub async fn stream_chat_completion(
-    events: &mut ChatEvents<'_>,
-    http: &AiHttpClient,
+pub struct Payload {
+    pub url: String,
+    pub body: Vec<u8>,
+    format: StreamFormat,
+}
+pub fn chat_payload(
     config: &AiProviderConfig,
-    api_key: &str,
-    local_base_url: Option<&str>,
     model_override: Option<&str>,
     system_prompt: &str,
     history: &[ChatMessage],
     prompt: &str,
     grounded: bool,
-    cancel_token: CancellationToken,
-) -> Result<(String, bool), String> {
-    let base = effective_base_url(config, local_base_url)?;
+) -> Result<Payload, String> {
+    let base = effective_base_url(config, None)?;
     let model = effective_model(config, model_override)?;
     let temp = if grounded {
         config.temperature.min(0.25)
@@ -309,7 +306,7 @@ pub async fn stream_chat_completion(
         config.temperature
     };
 
-    let (response_fut, format) = match config.provider {
+    let (url, body, format) = match config.provider {
         AiProviderKind::Local
         | AiProviderKind::OpenAi
         | AiProviderKind::OpenRouter
@@ -323,12 +320,7 @@ pub async fn stream_chat_completion(
                 "temperature": temp,
                 "messages": to_openai_messages(system_prompt, history, prompt),
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .headers(bearer_headers(config, api_key)?)
-                .json(&body);
-            (req.send(), StreamFormat::OpenAiSse)
+            (url, body, StreamFormat::OpenAiSse)
         }
         AiProviderKind::Anthropic => {
             let url = format!("{base}/messages");
@@ -352,18 +344,15 @@ pub async fn stream_chat_completion(
                 "system": system_prompt,
                 "messages": messages,
             });
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            headers.insert(
-                "x-api-key",
-                HeaderValue::from_str(api_key.trim())
-                    .map_err(|e| format!("Invalid Anthropic API key header: {e}"))?,
-            );
-            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-            let req = http.stream_client.post(url).headers(headers).json(&body);
-            (req.send(), StreamFormat::AnthropicSse)
+            (url, body, StreamFormat::AnthropicSse)
         }
         AiProviderKind::GoogleGemini => {
+            if !model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                return Err("Invalid Gemini model ID".into());
+            }
             let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
             let mut contents = Vec::new();
             for msg in history {
@@ -388,13 +377,7 @@ pub async fn stream_chat_completion(
                 "contents": contents,
                 "generationConfig": { "temperature": temp }
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .header(CONTENT_TYPE, "application/json")
-                .header("x-goog-api-key", api_key.trim())
-                .json(&body);
-            (req.send(), StreamFormat::GeminiSse)
+            (url, body, StreamFormat::GeminiSse)
         }
         AiProviderKind::OllamaLocal | AiProviderKind::OllamaRemote => {
             let url = format!("{base}/api/chat");
@@ -404,14 +387,38 @@ pub async fn stream_chat_completion(
                 "options": { "temperature": temp },
                 "messages": to_openai_messages(system_prompt, history, prompt),
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .headers(bearer_headers(config, api_key)?)
-                .json(&body);
-            (req.send(), StreamFormat::OllamaNdjson)
+            (url, body, StreamFormat::OllamaNdjson)
         }
     };
+
+    Ok(Payload {
+        url,
+        body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+        format,
+    })
+}
+
+pub async fn stream_chat_completion(
+    events: &mut ChatEvents<'_>,
+    http: &AiHttpClient,
+    config: &AiProviderConfig,
+    api_key: &str,
+    payload: Payload,
+    cancel_token: CancellationToken,
+) -> Result<(String, bool), String> {
+    let Payload { url, body, format } = payload;
+    let req = http.stream_client.post(url).body(body);
+    let response_fut = match format {
+        StreamFormat::AnthropicSse => req
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-api-key", api_key.trim())
+            .header("anthropic-version", "2023-06-01"),
+        StreamFormat::GeminiSse => req
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-goog-api-key", api_key.trim()),
+        _ => req.headers(bearer_headers(config, api_key)?),
+    }
+    .send();
 
     let response = tokio::select! {
         biased;
