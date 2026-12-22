@@ -18,3 +18,5 @@ pub mod context_budget;
 #[cfg(test)]
 mod metrics;
 pub mod compare_documents;
+#[cfg(test)]
+mod ocr_worker;

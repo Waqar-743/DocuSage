@@ -23,3 +23,7 @@ All new entries below are **proposed** until marked implemented. Keep existing e
 ## Backup and retention (implemented)
 
 chat.exportBackupJson({paths:false, excerpts:false}) omits attachment paths and citation data by default. Warn that messages can contain quotations. chat.purgeEvidence(documentId) clears retained references for that ID. On docusage-storage-error warn that local changes are unsaved. migration.recoveredState() returns a preserved unreadable snapshot or null. Offer export before recovery. Imported paths and evidence are quarantined.
+
+## Optional packs (disabled)
+
+Only test harnesses exist for English BGE and PDFium/Tesseract. Show partialPages as possible low coverage, never infer missing clauses. Explain that the user can run local OCR separately and import a searchable copy. No downloads or activation controls.
