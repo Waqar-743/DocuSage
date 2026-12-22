@@ -40,7 +40,15 @@ pub fn digest(path: &str) -> Result<String, String> {
     let (path, _, _) = validate_document_path(path)?;
     let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut input, &mut hasher).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 

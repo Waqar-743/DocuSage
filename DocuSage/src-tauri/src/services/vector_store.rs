@@ -524,13 +524,21 @@ impl VectorStore {
         let fetch_k = (top_k * 4).max(20);
         let mut fts_ranks = Vec::<i64>::new();
         if let Some(fts_query) = sanitize_fts_query(query) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT c.id FROM chunks_fts
+            // FTS5 understands rowid ranges. A small scope should not scan every
+            // posting in the library. The document join still enforces authority.
+            let sql = if source_paths.is_some_and(|p| p.len() <= 16) {
+                "SELECT c.id FROM chunks_fts CROSS JOIN chunks c ON c.id=chunks_fts.rowid
+                JOIN allowed_docs a ON a.id=c.document_id
+                WHERE chunks_fts MATCH ?1 AND chunks_fts.rowid BETWEEN
+                 (SELECT min((SELECT min(id) FROM chunks WHERE document_id=d.id)) FROM allowed_docs d) AND
+                 (SELECT max((SELECT max(id) FROM chunks WHERE document_id=d.id)) FROM allowed_docs d)
+                ORDER BY bm25(chunks_fts), c.id LIMIT ?2"
+            } else {
+                "SELECT c.id FROM chunks_fts
                 JOIN chunks c ON c.id=chunks_fts.rowid JOIN allowed_docs a ON a.id=c.document_id
-                WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts), c.id LIMIT ?2",
-                )
-                .map_err(sql_error)?;
+                WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts), c.id LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql).map_err(sql_error)?;
             let rows = stmt
                 .query_map(
                     params![format!("content : ({fts_query})"), fetch_k],
