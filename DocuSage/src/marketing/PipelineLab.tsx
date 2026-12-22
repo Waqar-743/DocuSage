@@ -35,14 +35,14 @@ export function PipelineLab() {
   const routeMode = isFullContext
     ? 'Full Context'
     : offlineOnly
-      ? 'FTS5 Offline'
-      : 'Hybrid RAG';
+      ? 'Offline search'
+      : 'Passage search';
 
   const routeNote = isFullContext
     ? '≤12k chars — injected verbatim. Zero chunk loss.'
     : offlineOnly
-      ? 'Zero-dependency SQLite FTS5 BM25. Instant offline.'
-      : 'SQLite FTS5 BM25 + Cosine Vector merged via RRF.';
+      ? 'SQLite FTS5 finds the best passages. Nothing leaves the PC.'
+      : 'SQLite FTS5 finds the best passages. You approve what is sent.';
 
   const tokenBudgetUsed = isFullContext
     ? Math.min(92, Math.max(14, Math.round((chars / 12000) * 84)))
@@ -91,7 +91,7 @@ export function PipelineLab() {
             <div className="slider-ticks" aria-hidden="true">
               <span>2k (Full Context)</span>
               <span>12k threshold</span>
-              <span>620k (Hybrid RAG)</span>
+              <span>620k (Passage search)</span>
             </div>
           </div>
 
@@ -106,7 +106,7 @@ export function PipelineLab() {
             ) : (
               <Sparkles size={15} aria-hidden="true" />
             )}
-            <span>{offlineOnly ? 'Embeddings Off (FTS5)' : 'Embeddings Active'}</span>
+            <span>{offlineOnly ? 'Offline-only mode on' : 'Offline-only mode off'}</span>
           </button>
         </div>
       </div>

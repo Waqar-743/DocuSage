@@ -115,7 +115,7 @@ function MarketingSite() {
           <div id="primary-nav-links" className={`nav-links ${navOpen ? 'is-open' : ''}`}>
             <a href="#story" onClick={() => setNavOpen(false)}>Story</a>
             <a href="#rhythm" onClick={() => setNavOpen(false)}>Spotlight</a>
-            <a href="#how-it-works" onClick={() => setNavOpen(false)}>Hybrid RAG</a>
+            <a href="#how-it-works" onClick={() => setNavOpen(false)}>How it works</a>
             <a href="#privacy" onClick={() => setNavOpen(false)}>Privacy</a>
             <a href="#product" onClick={() => setNavOpen(false)}>Workspace</a>
             <a
@@ -152,7 +152,7 @@ function MarketingSite() {
                   Ask your files. <em>Keep them yours.</em>
                 </h1>
                 <p className="hero-sub">
-                  36 formats. Hybrid SQLite RAG. Summon anywhere with{' '}
+                  36 formats. Answers with sources. Summon anywhere with{' '}
                   <kbd className="inline-kbd">Alt+Space</kbd>.
                 </p>
 
@@ -341,7 +341,7 @@ function MarketingSite() {
           </div>
         </section>
 
-        {/* CHAPTER 03: UNDER THE HOOD — INTERACTIVE SMART CONTEXT & HYBRID RAG */}
+        {/* CHAPTER 03: UNDER THE HOOD — INTERACTIVE SMART CONTEXT */}
         <section className="pipeline-band" id="how-it-works" aria-labelledby="pipeline-heading">
           <div className="shell">
             <div className="section-head">
@@ -364,7 +364,7 @@ function MarketingSite() {
             <div className="section-head centered">
               <p className="chapter-tag">Chapter 04 · Privacy Boundary</p>
               <h2 id="privacy-heading">
-                Your files stay home. <em>Always.</em>
+                Nothing leaves <em>without your say.</em>
               </h2>
               <p className="section-sub">
                 Flip the switch to inspect exactly what stays on disk and what crosses the wire.

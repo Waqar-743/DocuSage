@@ -56,7 +56,7 @@ export function PrivacyVault() {
             </li>
             <li>
               <Database size={16} aria-hidden="true" />
-              <span>SQLite vectors.db &amp; FTS5 index</span>
+              <span>The local search index</span>
               <Check size={15} aria-hidden="true" className="check-ok" />
             </li>
             <li>
@@ -77,7 +77,7 @@ export function PrivacyVault() {
         <div className={`vault-zone vault-network ${mode === 'local' ? 'is-sealed' : 'is-bridged'}`}>
           <div className="vault-head">
             <span className={`vault-tag ${mode === 'local' ? 'sealed' : 'bridged'}`}>
-              {mode === 'local' ? '0 Bytes Sent' : 'Excerpts Only'}
+              {mode === 'local' ? '0 Bytes Sent' : 'Only What You Approve'}
             </span>
             <strong>{mode === 'local' ? 'Air-Gapped Offline' : 'Chosen Provider'}</strong>
           </div>
@@ -102,7 +102,7 @@ export function PrivacyVault() {
             ) : (
               <div className="vault-cloud-summary">
                 <p className="vault-verdict">
-                  <strong>Prompt + Top-K excerpts only.</strong> Raw files never upload.
+                  <strong>You review every request first.</strong> It can include matching passages or, for short files, the entire text.
                 </p>
                 <div className="provider-pills" aria-label="Supported providers">
                   {CLOUD_PROVIDERS.map((provider) => (

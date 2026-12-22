@@ -31,8 +31,8 @@ function buildReply(doc: SandboxDoc, prompt: string): { text: string; citation: 
   }
   if (lower.includes('size') || lower.includes('mb') || lower.includes('fast') || lower.includes('rag')) {
     return {
-      text: 'DocuSage pairs a compact native desktop app with embedded SQLite FTS5 + in-Rust cosine RRF and a crash-isolated llama.cpp worker [1].',
-      citation: '[1] hybrid_search.rs · RRF Fusion (k = 60)',
+      text: 'DocuSage pairs a compact native desktop app with embedded SQLite FTS5 keyword search and a crash-isolated llama.cpp worker [1].',
+      citation: '[1] search.rs · SQLite FTS5',
     };
   }
   return {
@@ -101,7 +101,7 @@ export function SpotlightModal({ open, onClose }: Props) {
   const quickPrompts = [
     'When does the station open?',
     'Is my file uploaded to the cloud?',
-    'How does Hybrid RAG stay <10 MB?',
+    'How does search stay fast?',
   ];
 
   return (

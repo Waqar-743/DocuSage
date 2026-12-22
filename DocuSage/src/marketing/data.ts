@@ -33,7 +33,7 @@ export type SandboxDoc = {
   ext: string;
   sizeLabel: string;
   chars: number;
-  route: 'Full Context' | 'Hybrid RAG';
+  route: 'Full Context' | 'Passage search';
   question: string;
   answer: string;
   citationLabel: string;
@@ -49,11 +49,11 @@ export const SANDBOX_DOCS: SandboxDoc[] = [
     ext: 'PDF',
     sizeLabel: '4.2 MB',
     chars: 84200,
-    route: 'Hybrid RAG',
+    route: 'Passage search',
     question: 'When does the station open, and where is visitor check-in?',
     answer:
       'The Aurora field station opens at 08:30, with visitor check-in located in the east hall [1]. Blue field notebooks stay in cabinet seven.',
-    citationLabel: '[1] Aurora_field_guide.pdf · Chunk 4 · RRF 0.94',
+    citationLabel: '[1] Aurora_field_guide.pdf · Page 4',
     excerpt:
       'Aurora field station opens at 08:30. Visitor check-in is in the east hall. Blue notebooks stay in cabinet seven. Weekly instrument maintenance takes place on Friday.',
     tokens: 312,
@@ -61,17 +61,17 @@ export const SANDBOX_DOCS: SandboxDoc[] = [
   },
   {
     id: 'rag-rs',
-    name: 'hybrid_search.rs',
+    name: 'search.rs',
     ext: 'RS',
     sizeLabel: '8.4 KB',
     chars: 8400,
     route: 'Full Context',
-    question: 'How does v2 merge keyword and semantic scores?',
+    question: 'How does search pick passages?',
     answer:
-      'Small files under 12,000 characters inject verbatim. Larger files merge SQLite FTS5 BM25 ranks with in-Rust cosine similarity using Reciprocal Rank Fusion (k = 60) [1].',
-    citationLabel: '[1] hybrid_search.rs · Lines 42–58 · Full Context',
+      'Small files under 12,000 characters inject verbatim. Larger files are searched by keyword with SQLite FTS5, and the best BM25 matches are used [1].',
+    citationLabel: '[1] search.rs · Lines 42–44 · Full Context',
     excerpt:
-      'pub fn rrf_score(bm25_rank: usize, vec_rank: usize) -> f32 { 1.0 / (60.0 + bm25_rank as f32) + 1.0 / (60.0 + vec_rank as f32) }',
+      'SELECT chunk_id, bm25(chunks_fts) AS score FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY score LIMIT ?2',
     tokens: 245,
     latencyMs: 11,
   },
@@ -87,7 +87,7 @@ export const SANDBOX_DOCS: SandboxDoc[] = [
       'API keys are stored exclusively in the native OS keyring — never written to localStorage, SQLite, or plain config files [1].',
     citationLabel: '[1] security_notes.md · Section 2 · Full Context',
     excerpt:
-      'Credentials use the platform keyring service (Windows Credential Manager / Keychain / Secret Service). Local vectors.db runs in WAL mode inside user app data.',
+      'Credentials use the platform keyring service (Windows Credential Manager / Keychain / Secret Service). The search index stays inside user app data.',
     tokens: 188,
     latencyMs: 9,
   },
@@ -120,10 +120,10 @@ export const STORY_MOMENTS: StoryMoment[] = [
   {
     id: 'search',
     num: '02',
-    title: 'Ctrl+F misses meaning.',
-    caption: 'Right concept, slightly different words.',
-    reliefTitle: 'Hybrid SQLite RAG.',
-    reliefCaption: 'Keywords + vectors fused in milliseconds.',
+    title: 'Ctrl+F, one file at a time.',
+    caption: 'And you still have to read every hit.',
+    reliefTitle: 'Search every file at once.',
+    reliefCaption: 'Best passages first, with the source.',
     image: IMAGES.searching,
     reliefImage: IMAGES.teaching,
     alt: 'DocuSage mascot squinting at a laptop searching files',
@@ -133,8 +133,8 @@ export const STORY_MOMENTS: StoryMoment[] = [
     num: '03',
     title: 'Uploads break trust.',
     caption: 'Private drafts sent to someone else’s server.',
-    reliefTitle: 'Zero files uploaded.',
-    reliefCaption: 'Run offline GGUF or send excerpts only.',
+    reliefTitle: 'You approve every send.',
+    reliefCaption: 'Run offline, or preview the whole request first.',
     image: IMAGES.bored,
     reliefImage: IMAGES.privacy,
     alt: 'DocuSage mascot waiting beside a clock',
@@ -307,7 +307,7 @@ export const FAQ_ITEMS = [
   },
   {
     q: 'Does cloud mode upload my full files?',
-    a: 'No. Parsing, SQLite indexing, and retrieval stay on your machine. Cloud providers (Gemini 4, OpenAI GPT-6.2, Anthropic Claude 5.5) only receive your prompt, chat history, and retrieved excerpts.',
+    a: 'Only what you approve. Before anything is sent to an online service, DocuSage shows a preview of the whole request. It can contain your question, earlier messages, matching passages and, for short files, the entire text of a file. Offline models send nothing.',
   },
   {
     q: 'How do I summon, adjust transparency, or quit DocuSage?',
@@ -315,7 +315,7 @@ export const FAQ_ITEMS = [
   },
   {
     q: 'Are AI answers and citations guaranteed accurate?',
-    a: 'No AI model is infallible. DocuSage includes an expandable Smart Context Inspector so you can verify the exact retrieved excerpts against your original file.',
+    a: 'No AI model is infallible. DocuSage includes a Sources panel so you can check the passages behind an answer against your original file.',
   },
   {
     q: 'Which platforms are supported?',

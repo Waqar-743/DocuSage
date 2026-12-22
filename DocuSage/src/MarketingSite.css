@@ -1308,7 +1308,7 @@ body.marketing-body {
   background: var(--emerald-soft);
 }
 
-.pipe-node.pipe-mode-fts5-offline {
+.pipe-node.pipe-mode-offline-search {
   border-color: #d97706;
   background: var(--amber-soft);
 }

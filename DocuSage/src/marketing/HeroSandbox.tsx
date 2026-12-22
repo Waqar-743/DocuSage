@@ -127,7 +127,7 @@ export function HeroSandbox({ onSummonSpotlight }: Props) {
             </div>
             <div>
               <span>Network</span>
-              <strong>{engine === 'local' ? '0 B sent' : 'Excerpt only'}</strong>
+              <strong>{engine === 'local' ? '0 B sent' : 'After you approve'}</strong>
             </div>
           </div>
         </div>
@@ -136,8 +136,8 @@ export function HeroSandbox({ onSummonSpotlight }: Props) {
           <div className="chat-header-bar">
             <span className="route-pill">
               <Sparkles size={13} aria-hidden="true" />
-              {activeDoc.route === 'Hybrid RAG'
-                ? 'Hybrid RAG · SQLite FTS5 + Cosine RRF'
+              {activeDoc.route === 'Passage search'
+                ? 'Passage search · SQLite FTS5'
                 : 'Full Context · Verbatim (≤12k chars)'}
             </span>
             <span className="token-pill">{activeDoc.tokens} tok</span>

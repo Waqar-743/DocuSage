@@ -11,12 +11,12 @@
     <image:image>
       <image:loc>https://waqar-743.github.io/DocuSage/media/desktop-dark.webp</image:loc>
       <image:title>DocuSage 2.0 Dark Mode Desktop Workspace</image:title>
-      <image:caption>Private local AI PDF chat and Hybrid SQLite RAG workspace in dark mode</image:caption>
+      <image:caption>Private local AI PDF chat and document search workspace in dark mode</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://waqar-743.github.io/DocuSage/media/desktop-light.webp</image:loc>
       <image:title>DocuSage 2.0 Light Mode Desktop Workspace</image:title>
-      <image:caption>Private local AI PDF chat and Hybrid SQLite RAG workspace in light mode</image:caption>
+      <image:caption>Private local AI PDF chat and document search workspace in light mode</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://waqar-743.github.io/DocuSage/media/desktop-models.webp</image:loc>
