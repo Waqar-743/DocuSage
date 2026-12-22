@@ -97,8 +97,9 @@
 
 ## Privacy Boundary
 
-- **Offline mode:** Documents, extracted text, SQLite search index, embeddings, prompts, responses, model files, and chat history stay **100% on your computer**.
-- **Cloud provider mode:** Document parsing and semantic retrieval still run locally on your machine. Only your active prompt, conversation history, and the top retrieved excerpts are sent to the provider you selected. API keys are stored exclusively in your native OS keyring.
+- Import and keyword search run locally. Built-in GGUF chat runs on this device. Strict offline mode blocks provider requests including loopback, discovery, downloads, external links and update checks. Other modes allow these network features.
+- Review each external chat send. The system prompt can include **whole documents**, excerpts and names. History can include earlier document text. Provider retention rules apply once sent. Keys use the OS keyring.
+- Local databases and exported backups can contain plaintext paths, questions and quotations. Removing a library entry leaves the original file, chat history and independent backups in place.
 
 ---
 

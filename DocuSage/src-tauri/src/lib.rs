@@ -180,6 +180,7 @@ pub fn run() {
                     .write()
                     .map_err(|e| e.to_string())? = config.lexical();
             }
+            app.state::<AppState>().offline.store(app.path().app_config_dir()?.join("strict-offline").try_exists()?,std::sync::atomic::Ordering::SeqCst);
             assistant::setup(app)
         })
         .on_window_event(assistant::handle_window_event)
@@ -202,6 +203,7 @@ pub fn run() {
             providers::set_active_ai_provider,
             providers::test_ai_provider_connection,
             providers::fetch_ai_provider_models,
+            commands::prepare_chat,commands::confirm_chat,commands::get_network_mode,commands::set_network_mode,commands::open_external,
             commands::chat_send,
             commands::chat_general,
             commands::chat_rag,

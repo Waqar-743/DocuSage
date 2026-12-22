@@ -167,8 +167,11 @@ fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn keyring_entry(provider_id: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, &format!("ai-provider:{provider_id}:api-key"))
-        .map_err(|e| format!("Secure credential storage is unavailable: {e}"))
+    keyring::Entry::new(
+        KEYRING_SERVICE,
+        &format!("ai-provider:{provider_id}:api-key"),
+    )
+    .map_err(|e| format!("Secure credential storage is unavailable: {e}"))
 }
 
 pub fn read_api_key(provider_id: &str) -> Option<String> {
@@ -245,7 +248,10 @@ fn generate_provider_id() -> String {
     format!("provider-{millis}")
 }
 
-pub fn resolve_provider(app: &AppHandle, provider_id: Option<&str>) -> Result<AiProviderConfig, String> {
+pub fn resolve_provider(
+    app: &AppHandle,
+    provider_id: Option<&str>,
+) -> Result<AiProviderConfig, String> {
     let store = read_store(app);
     let target_id = provider_id.unwrap_or(&store.active_provider_id);
     if let Some(provider) = store.providers.iter().find(|p| p.id == target_id) {
@@ -254,11 +260,7 @@ pub fn resolve_provider(app: &AppHandle, provider_id: Option<&str>) -> Result<Ai
         }
         return Ok(provider.clone());
     }
-    store
-        .providers
-        .into_iter()
-        .find(|p| p.id == LOCAL_PROVIDER_ID)
-        .ok_or_else(|| "No AI provider configured.".to_string())
+    Err("Unknown provider".into())
 }
 
 pub fn api_key_for(config: &AiProviderConfig) -> Result<String, String> {
@@ -268,9 +270,15 @@ pub fn api_key_for(config: &AiProviderConfig) -> Result<String, String> {
         | AiProviderKind::OllamaRemote
         | AiProviderKind::LmStudio
         | AiProviderKind::LmStudioRemote
-        | AiProviderKind::CustomOpenAiCompatible => Ok(read_api_key(&config.id).unwrap_or_default()),
-        _ => read_api_key(&config.id)
-            .ok_or_else(|| format!("No API key is saved for {}. Add one in Settings -> Providers.", config.name)),
+        | AiProviderKind::CustomOpenAiCompatible => {
+            Ok(read_api_key(&config.id).unwrap_or_default())
+        }
+        _ => read_api_key(&config.id).ok_or_else(|| {
+            format!(
+                "No API key is saved for {}. Add one in Settings -> Providers.",
+                config.name
+            )
+        }),
     }
 }
 
@@ -288,7 +296,11 @@ fn validate_provider(config: &AiProviderConfigInput) -> Result<(), String> {
         return Err("The local profile cannot be changed into a remote provider.".into());
     }
     if config.provider == AiProviderKind::Local
-        && (!config.enabled || config.id.as_deref().is_some_and(|id| id != LOCAL_PROVIDER_ID))
+        && (!config.enabled
+            || config
+                .id
+                .as_deref()
+                .is_some_and(|id| id != LOCAL_PROVIDER_ID))
     {
         return Err("The local profile must stay enabled and use its reserved ID.".into());
     }
@@ -300,8 +312,8 @@ fn validate_provider(config: &AiProviderConfigInput) -> Result<(), String> {
             .filter(|v| !v.trim().is_empty())
             .or(default_base.as_deref())
             .unwrap_or_default();
-        let url = reqwest::Url::parse(raw.trim())
-            .map_err(|_| "Enter a valid HTTP or HTTPS base URL.")?;
+        let url =
+            reqwest::Url::parse(raw.trim()).map_err(|_| "Enter a valid HTTP or HTTPS base URL.")?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -378,6 +390,19 @@ pub fn save_ai_provider_config(
     let incoming_key = input.api_key.clone().unwrap_or_default();
     let mut config = normalize_config(input, existing);
 
+    if config.provider != AiProviderKind::Local {
+        if config.id == LOCAL_PROVIDER_ID {
+            return Err("Reserved provider ID".into());
+        }
+        crate::services::ai_client::effective_base_url(&config, None)?;
+        if existing.is_none_or(|p| p.base_url != config.base_url || p.provider != config.provider)
+            && read_api_key(&config.id).is_some()
+            && !delete_key
+        {
+            return Err("Remove the saved key before changing endpoints. Save the new endpoint, then re-enter its key.".into());
+        }
+    }
+    app.state::<AppState>().invalidate_plans();
     if config.provider == AiProviderKind::Local {
         config.id = LOCAL_PROVIDER_ID.to_string();
         config.api_key_set = false;
@@ -431,6 +456,7 @@ pub fn set_active_ai_provider(app: AppHandle, provider_id: String) -> Result<Str
     {
         return Err("Enable this provider before making it active.".into());
     }
+    app.state::<AppState>().invalidate_plans();
     store.active_provider_id = provider_id.clone();
     write_store(&app, &store)?;
     Ok(provider_id)
@@ -477,6 +503,7 @@ pub async fn test_ai_provider_connection(
         });
     }
 
+    state.online()?;
     let api_key = match api_key_for(&config) {
         Ok(key) => key,
         Err(_) => {
@@ -540,6 +567,7 @@ pub async fn fetch_ai_provider_models(
             .collect());
     }
 
+    state.online()?;
     let api_key = api_key_for(&config)?;
     fetch_provider_models(&state.http, &config, &api_key).await
 }

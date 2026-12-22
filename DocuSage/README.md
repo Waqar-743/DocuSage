@@ -26,7 +26,7 @@
   <img src="public/media/desktop-models.webp" alt="DocuSage Offline models catalog" width="100%" />
 </p>
 
-DocuSage runs locally on your desktop with a crash-isolated `llama.cpp` offline engine, 36-format local SQLite FTS5 + Vector RAG, latest cloud providers (Gemini 4, OpenAI GPT-6.2, Anthropic Claude 5.5), 8 high-contrast themes, and instant whole-app transparency (`Shift + -` / `Shift + +`).
+Import and keyword search run locally. Built-in GGUF inference uses a separate worker. External chat requires review and may include whole documents and prior conversations. Backups are plaintext. See the root privacy section for network controls.
 
 ## Quick Commands
 

@@ -69,7 +69,9 @@ impl RagConfig {
             return Err("Token budget must be between 500 and 32,000.".into());
         }
         if !(1_000..=100_000).contains(&self.full_context_threshold) {
-            return Err("Full context threshold must be between 1,000 and 100,000 characters.".into());
+            return Err(
+                "Full context threshold must be between 1,000 and 100,000 characters.".into(),
+            );
         }
         Ok(())
     }
@@ -77,6 +79,10 @@ impl RagConfig {
 
 /// Global application state shared across all Tauri commands.
 pub struct AppState {
+    pub plans: Mutex<HashMap<String, crate::commands::Pending>>,
+    pub imports: tokio::sync::Mutex<()>,
+    pub grants: Mutex<std::collections::HashSet<String>>,
+    pub offline: std::sync::atomic::AtomicBool,
     /// Resolved directory that contains user GGUF model files.
     pub model_path: RwLock<PathBuf>,
     /// Filename of the currently connected GGUF model (or `None`).
@@ -97,8 +103,22 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn online(&self) -> Result<(), String> {
+        if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("Strict offline mode is enabled".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn invalidate_plans(&self) {
+        self.plans.lock().unwrap().clear();
+    }
     pub fn new(model_path: PathBuf) -> Self {
         Self {
+            plans: Mutex::default(),
+            imports: tokio::sync::Mutex::new(()),
+            grants: Mutex::default(),
+            offline: false.into(),
             model_path: RwLock::new(model_path),
             connected_model_file: RwLock::new(None),
             active_requests: Mutex::new(HashMap::new()),

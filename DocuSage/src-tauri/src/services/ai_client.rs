@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::providers::{AiProviderConfig, AiProviderKind};
 use crate::services::sse::{StreamDelta, StreamFormat, StreamParser};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub sender: String,
@@ -69,6 +69,8 @@ pub struct AiHttpClient {
 impl AiHttpClient {
     pub fn new() -> Self {
         let stream_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .read_timeout(std::time::Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(8)
             .user_agent("DocuSage/2.0")
@@ -76,6 +78,8 @@ impl AiHttpClient {
             .expect("failed to construct stream reqwest client");
 
         let api_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .read_timeout(std::time::Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
@@ -133,7 +137,10 @@ fn bearer_headers(config: &AiProviderConfig, api_key: &str) -> Result<HeaderMap,
         }
     }
     if config.provider == AiProviderKind::OpenRouter {
-        headers.insert("HTTP-Referer", HeaderValue::from_static("https://docusage.app"));
+        headers.insert(
+            "HTTP-Referer",
+            HeaderValue::from_static("https://docusage.app"),
+        );
         headers.insert("X-Title", HeaderValue::from_static("DocuSage"));
     }
     Ok(headers)
@@ -156,7 +163,10 @@ fn to_openai_messages(system_prompt: &str, history: &[ChatMessage], prompt: &str
     messages
 }
 
-fn effective_base_url(config: &AiProviderConfig, local_base_url: Option<&str>) -> Result<String, String> {
+pub fn effective_base_url(
+    config: &AiProviderConfig,
+    local_base_url: Option<&str>,
+) -> Result<String, String> {
     if config.provider == AiProviderKind::Local {
         return local_base_url
             .map(|u| u.trim_end_matches('/').to_string())
@@ -165,15 +175,45 @@ fn effective_base_url(config: &AiProviderConfig, local_base_url: Option<&str>) -
                     .to_string()
             });
     }
-    config
-        .base_url
-        .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| "Base URL is required for this provider.".to_string())
+    validated_endpoint(config.base_url.as_deref().unwrap_or_default())
+}
+pub fn validated_endpoint(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid provider URL")?;
+    let host = url.host_str().ok_or("Missing host")?;
+    let private = matches!(host, "localhost" | "[::1]")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !(url.scheme() == "https" || (url.scheme() == "http" && private))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Use HTTPS or HTTP on loopback, without credentials, query or fragment.".into(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').into())
 }
 
-fn effective_model(config: &AiProviderConfig, model_override: Option<&str>) -> Result<String, String> {
+#[test]
+fn rejects_insecure_endpoints() {
+    for bad in [
+        "http://example.org",
+        "http://localhost.example.org",
+        "https://secret@host",
+        "file:///local",
+    ] {
+        assert!(validated_endpoint(bad).is_err());
+    }
+    assert!(validated_endpoint("http://127.0.0.1:1234").is_ok());
+}
+
+pub fn effective_model(
+    config: &AiProviderConfig,
+    model_override: Option<&str>,
+) -> Result<String, String> {
     if let Some(m) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
         return Ok(m.to_string());
     }
@@ -275,7 +315,11 @@ pub async fn stream_chat_completion(
             let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
             let mut contents = Vec::new();
             for msg in history {
-                let role = if msg.sender == "user" { "user" } else { "model" };
+                let role = if msg.sender == "user" {
+                    "user"
+                } else {
+                    "model"
+                };
                 if !msg.text.trim().is_empty() {
                     contents.push(serde_json::json!({
                         "role": role,
@@ -428,7 +472,8 @@ pub async fn verify_and_fetch_provider_models(
     match config.provider {
         AiProviderKind::OllamaLocal | AiProviderKind::OllamaRemote => {
             let url = format!("{base}/api/tags");
-            let headers = bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
+            let headers =
+                bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
             let resp = http
                 .api_client
                 .get(url)
@@ -437,7 +482,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Ollama request failed ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Ollama request failed ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -452,10 +500,9 @@ pub async fn verify_and_fetch_provider_models(
                     "Connection Error: Ollama returned HTTP {status}."
                 )));
             }
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderFetchError::ConnectionError(format!("Invalid Ollama tags JSON: {e}")))?;
+            let json: Value = resp.json().await.map_err(|e| {
+                ProviderFetchError::ConnectionError(format!("Invalid Ollama tags JSON: {e}"))
+            })?;
             let mut models: Vec<ProviderModelInfo> = json["models"]
                 .as_array()
                 .into_iter()
@@ -479,7 +526,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach Google Gemini ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach Google Gemini ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -513,8 +563,7 @@ pub async fn verify_and_fetch_provider_models(
                     m["supportedGenerationMethods"]
                         .as_array()
                         .is_some_and(|arr| {
-                            arr.iter()
-                                .any(|v| v.as_str() == Some("generateContent"))
+                            arr.iter().any(|v| v.as_str() == Some("generateContent"))
                         })
                 })
                 .filter_map(|m| {
@@ -535,8 +584,11 @@ pub async fn verify_and_fetch_provider_models(
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-api-key",
-                HeaderValue::from_str(api_key.trim())
-                    .map_err(|_| ProviderFetchError::InvalidApiKey("Invalid API Key: Contains invalid header characters.".into()))?,
+                HeaderValue::from_str(api_key.trim()).map_err(|_| {
+                    ProviderFetchError::InvalidApiKey(
+                        "Invalid API Key: Contains invalid header characters.".into(),
+                    )
+                })?,
             );
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             let resp = http
@@ -547,7 +599,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach Anthropic ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach Anthropic ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -584,7 +639,8 @@ pub async fn verify_and_fetch_provider_models(
         _ => {
             // OpenAI, OpenRouter, LM Studio, Custom OpenAI-compatible
             let url = format!("{base}/models");
-            let headers = bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
+            let headers =
+                bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
             let resp = http
                 .api_client
                 .get(url)
@@ -593,7 +649,11 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach {} ({})", config.name, e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach {} ({})",
+                            config.name,
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -610,10 +670,9 @@ pub async fn verify_and_fetch_provider_models(
                     config.name
                 )));
             }
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderFetchError::ConnectionError(format!("Invalid models JSON: {e}")))?;
+            let json: Value = resp.json().await.map_err(|e| {
+                ProviderFetchError::ConnectionError(format!("Invalid models JSON: {e}"))
+            })?;
             let mut models: Vec<ProviderModelInfo> = json["data"]
                 .as_array()
                 .into_iter()

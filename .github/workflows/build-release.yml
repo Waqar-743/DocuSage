@@ -182,13 +182,15 @@ jobs:
           $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $latestJson -Encoding utf8NoBOM
           $assets += @(Get-Item "$($nsis.FullName).sig", "$($msi.FullName).sig", $latestJson)
           }
+          $title = "DocuSage $env:RELEASE_TAG"
+          if (-not $signed) { $title += ' (manual download only)' }
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @($assets.FullName) $checksums --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed' }
-            gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --title "DocuSage $env:RELEASE_TAG" --notes-file "DocuSage/docs/releases/$env:RELEASE_TAG.md"
+            gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --title $title --notes-file "DocuSage/docs/releases/$env:RELEASE_TAG.md"
             if ($LASTEXITCODE -ne 0) { throw 'Release metadata update failed' }
           } else {
-            gh release create $env:RELEASE_TAG @($assets.FullName) $checksums --repo $env:GITHUB_REPOSITORY --verify-tag --title "DocuSage $env:RELEASE_TAG" --notes-file "DocuSage/docs/releases/$env:RELEASE_TAG.md"
+            gh release create $env:RELEASE_TAG @($assets.FullName) $checksums --repo $env:GITHUB_REPOSITORY --verify-tag --title $title --notes-file "DocuSage/docs/releases/$env:RELEASE_TAG.md"
             if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
           }

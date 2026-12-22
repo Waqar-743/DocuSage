@@ -258,23 +258,6 @@ pub async fn prepare_context(
     });
 }
 
-pub fn context_appendix(chunks: &[RetrievedChunk]) -> String {
-    if chunks.is_empty() {
-        return String::new();
-    }
-    let mut text = String::from("\n\n---\nRetrieved Context\n");
-    for (i, chunk) in chunks.iter().enumerate() {
-        text.push_str(&format!(
-            "\n[{}] {} (score {:.3})\n{}\n",
-            i + 1,
-            chunk.document_name,
-            chunk.score,
-            chunk.content
-        ));
-    }
-    text
-}
-
 pub fn resolve_vector_db_path(app_data_dir: Option<PathBuf>) -> Result<PathBuf, String> {
     app_data_dir
         .map(|p| p.join("vectors.db"))

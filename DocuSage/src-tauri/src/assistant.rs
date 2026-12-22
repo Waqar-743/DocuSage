@@ -942,9 +942,11 @@ pub fn cycle_assistant_window_mode(app: AppHandle) -> Result<AssistantWindowMode
 }
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<String, String> {
+pub async fn check_for_updates(state: tauri::State<'_,crate::state::AppState>) -> Result<String, String> {
+    state.online()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("DocuSage update check")
         .build()
         .map_err(|e| e.to_string())?;
