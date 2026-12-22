@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
-  Evidence, ChatPlan, NetworkMode, AiProviderConfig,
+  DocumentComparison, Evidence, ChatPlan, NetworkMode, AiProviderConfig,
   AiProviderConfigInput,
   AssistantSettings,
   AssistantStatus,
@@ -554,4 +554,21 @@ export async function readEvidence(id: string): Promise<Evidence> {
   const hit = Array.from(previewHits.values()).find(h => h.id === id);
   if (!hit) throw Error('SourceUnavailable');
   return hit;
+}
+
+export async function compareDocuments(leftId:string, rightId:string, question:string): Promise<DocumentComparison> {
+  if (leftId === rightId || !question.trim()) throw Error('Choose two different documents and a question');
+  if (isTauri()) return invoke('compare_documents', {leftId,rightId,question});
+  const [left, right] = await Promise.all([leftId, rightId].map(id => searchPassages([id],question,5,crypto.randomUUID())));
+  return {left,right,question, leftRevision:previewHits.get(leftId)?.revisionId, rightRevision:previewHits.get(rightId)?.revisionId,
+    leftName:previewHits.get(leftId)?.documentName, rightName:previewHits.get(rightId)?.documentName};
+}
+
+export function comparisonMarkdown(data:DocumentComparison, includeQuotes=false): string {
+  const escape = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('|','&#124;').replace(/[\r\n]+/g,' ');
+  const excerpts = (hits:Evidence[]) => hits.length ? hits.map(h => escape(h.documentName) + ' (' +
+    (h.page ? 'page ' + h.page : 'lines ' + h.lineRange?.join('-')) + ', ' + h.revisionId + ')' +
+    (includeQuotes ? ' “' + escape(h.text) + '”' : '')).join('<br>') : 'Not found in searched passages';
+  return ['### ' + escape(data.question),'','| ' + escape(data.leftName ?? 'Left') + ' | ' + escape(data.rightName ?? 'Right') + ' |',
+    '| --- | --- |','| ' + excerpts(data.left) + ' | ' + excerpts(data.right) + ' |'].join('\n');
 }

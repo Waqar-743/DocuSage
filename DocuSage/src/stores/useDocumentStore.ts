@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
 import { useChatStore } from "./useChatStore";
-import type { Evidence, SourceSet, NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
+import type { DocumentComparison, Evidence, SourceSet, NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
 import { useUiStore } from './useUiStore';
 
 const setsKey = 'docusage:sets:v3';
@@ -14,7 +14,12 @@ function readSets(): SourceSet[] {
 }
 let activeSearch: string | undefined;
 let readerGeneration = 0;
+let compareGeneration = 0;
 type DocumentState = {
+  compareDocuments: (leftId:string, rightId:string, question:string) => Promise<void>;
+  comparison: DocumentComparison | null;
+  comparing: boolean;
+  comparisonError: string | null;
   searchPassages: (scope: string[], query: string) => Promise<void>;
   cancelSearch: () => void;
   results: Evidence[];
@@ -43,6 +48,19 @@ type DocumentState = {
 };
 
 export const useDocumentStore = create<DocumentState>((set, get) => ({
+  comparison:null, comparing:false, comparisonError:null,
+  compareDocuments: async (leftId,rightId,question) => {
+    const generation = ++compareGeneration;
+    set({comparison:null, comparing:true, comparisonError:null});
+    try {
+      const comparison = await api.compareDocuments(leftId,rightId,question);
+      if (generation === compareGeneration) set({comparison});
+    } catch (err) {
+      if (generation === compareGeneration) set({comparisonError:String(err)});
+    } finally {
+      if (generation === compareGeneration) set({comparing:false});
+    }
+  },
   results: [], searching: false, searchError: null, selectedEvidence: null, reading:false, readerError:null,
   sourceSets: readSets(),
   saveSourceSet: (name, ids) => {
@@ -170,6 +188,8 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       const sourceSets = get().sourceSets.map(s => ({...s, documentIds:s.documentIds.filter(id => id !== removed)})).filter(s => s.documentIds.length);
       get().cancelSearch();
       ++readerGeneration;
+      ++compareGeneration;
+      set({comparison:null, comparing:false});
       set((s) => ({ documents: s.documents.filter(d => d.path !== filePath), sourceSets,
         reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));
       localStorage.setItem(setsKey, JSON.stringify(sourceSets));

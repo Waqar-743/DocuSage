@@ -1654,3 +1654,18 @@ pub fn open_external(
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn compare_documents(
+    app: tauri::AppHandle,
+    left_id: String,
+    right_id: String,
+    question: String,
+) -> Result<crate::services::compare_documents::DocumentComparison, String> {
+    let db = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || {
+        crate::services::compare_documents::compare(&db, left_id, right_id, question)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

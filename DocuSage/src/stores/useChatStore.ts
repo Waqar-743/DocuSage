@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import * as api from '../lib/api';
 import { createEmptyChat, loadOrMigrateState, persistV2State } from '../lib/migration';
 import type {
-  ChatPlan, ChatBranch,
+  DocumentComparison, ChatPlan, ChatBranch,
   ChatFolder,
   ChatMessageItem,
   ChatSession,
@@ -32,6 +32,7 @@ export type SearchMatch = {
 
 type ChatState = {
   pendingPlans: ChatPlan[];
+  saveComparison: (comparison: DocumentComparison) => void;
   confirmPlan: (id: string) => Promise<void>;
   cancelPlan: (id: string) => Promise<void>;
   excludeHistory: (id: string) => Promise<void>;
@@ -202,6 +203,14 @@ const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
   pendingPlans: [],
+  saveComparison: comparison => {
+    const current = get().getActiveChat();
+    const message:ChatMessageItem = {id:crypto.randomUUID(),sender:'bot',createdAt:Date.now(),comparison,
+      text:api.comparisonMarkdown(comparison)};
+    set(s => ({chats:s.chats.map(c => c.id !== current.id ? c : {...c, updatedAt:Date.now(),
+      branches:c.branches.map(b => b.id !== c.activeBranchId ? b : {...b,messages:[...b.messages,message]})})}));
+    syncPersist(get());
+  },
   confirmPlan: async id => { reviews.get(id)?.('send'); },
   cancelPlan: async id => { reviews.get(id)?.('cancel'); },
   excludeHistory: async id => { reviews.get(id)?.('exclude'); },
@@ -533,7 +542,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
 
     const history = branch.messages
-      .filter((m) => !m.isError && !m.interrupted && !m.isStreaming && m.text.trim().length > 0)
+      .filter((m) => !m.isError && !m.interrupted && !m.comparison && !m.isStreaming && m.text.trim().length > 0)
       .slice(-16)
       .map((m) => ({ sender: m.sender, text: m.text }));
 

@@ -59,6 +59,7 @@ function sanitizeMessages(messages: LegacyMessage[] | ChatMessageItem[] | undefi
       isError: Boolean(m.isError) || (wasInterrupted && !m.text?.trim()),
       providerLabel: 'providerLabel' in m ? m.providerLabel : undefined,
       modelLabel: 'modelLabel' in m ? m.modelLabel : undefined,
+      comparison: 'comparison' in m ? m.comparison : undefined,
       telemetry: 'telemetry' in m ? m.telemetry : undefined,
     };
   });

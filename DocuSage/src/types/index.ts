@@ -261,6 +261,7 @@ export type ChatHistoryMessage = {
 };
 
 export type ChatMessageItem = {
+  comparison?: DocumentComparison;
   id: string;
   sender: 'user' | 'bot';
   text: string;
@@ -360,3 +361,13 @@ export type Evidence = {
   method: 'keyword' | 'ocr';
 };
 export type SourceSet = {id: string; name: string; documentIds: string[]};
+
+export type DocumentComparison = {
+  question: string;
+  left: Evidence[];
+  right: Evidence[];
+  leftRevision?: string;
+  rightRevision?: string;
+  leftName?: string;
+  rightName?: string;
+};
