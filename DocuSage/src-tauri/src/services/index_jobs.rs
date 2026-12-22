@@ -54,6 +54,15 @@ pub fn digest(path: &str) -> Result<String, String> {
 
 impl Publication {
     pub fn extract(path: &str, cfg: &RagConfig) -> Result<Self, String> {
+        Self::extract_with(path, cfg, |_, _| Ok(()))
+    }
+
+    pub fn extract_with(
+        path: &str,
+        cfg: &RagConfig,
+        mut progress: impl FnMut(u32, u32) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        progress(0, 0)?;
         cfg.validate()?;
         let (file, _, _) = validate_document_path(path)?;
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
@@ -79,7 +88,9 @@ impl Publication {
                 if doc.is_encrypted() {
                     return Err("Encrypted PDF. Import an unlocked copy.".into());
                 }
-                for number in doc.get_pages().keys().copied() {
+                let pages = doc.get_pages();
+                for number in pages.keys().copied() {
+                    progress(number, pages.len() as u32)?;
                     let mut text = String::new();
                     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         pdf_extract::output_doc_page(
@@ -115,6 +126,7 @@ impl Publication {
                 cfg,
             ),
         }
+        progress(0, 1)?;
         if result.chunks.is_empty() {
             return Err(
                 "No readable text. Import a searchable copy after running OCR locally.".into(),
@@ -169,4 +181,101 @@ impl Publication {
             start = next;
         }
     }
+}
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Default)]
+pub struct Control {
+    // Pauses apply between pages and before publishing. No DB lock is held here.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+impl Control {
+    pub fn change(&self, action: &str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        match action {
+            "pause" => state.0 = true,
+            "resume" => state.0 = false,
+            "cancel" => state.1 = true,
+            _ => return Err("Unknown job control".into()),
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+    pub fn ensure_active(&self) -> Result<(), String> {
+        if self.state.lock().unwrap().1 {
+            Err("Cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn checkpoint(&self) -> Result<(), String> {
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(
+                self.state.lock().unwrap(),
+                std::time::Duration::from_secs(1800),
+                |(paused, cancelled)| *paused && !*cancelled,
+            )
+            .unwrap();
+        if state.1 || timeout.timed_out() {
+            return Err("Cancelled".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Jobs(Mutex<HashMap<String, Arc<Control>>>);
+pub struct Ticket<'a> {
+    registry: &'a Jobs,
+    key: String,
+    pub control: Arc<Control>,
+}
+impl Jobs {
+    pub fn begin(&self, key: String) -> Result<Ticket<'_>, String> {
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.contains_key(&key) {
+            return Err("Already indexing this document".into());
+        }
+        let control = Arc::new(Control::default());
+        jobs.insert(key.clone(), control.clone());
+        Ok(Ticket {
+            registry: self,
+            key,
+            control,
+        })
+    }
+    pub fn update(&self, key: &str, action: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(key)
+            .ok_or("Job finished")?
+            .change(action)
+    }
+}
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.key);
+    }
+}
+
+#[test]
+fn cancelled_pause_does_not_block_retry() {
+    let jobs = Jobs::default();
+    let ticket = jobs.begin("fixture".into()).unwrap();
+    assert!(jobs.begin("fixture".into()).is_err());
+    jobs.update("fixture", "pause").unwrap();
+    jobs.update("fixture", "cancel").unwrap();
+    assert!(ticket.control.checkpoint().is_err());
+    drop(ticket);
+    assert!(jobs
+        .begin("fixture".into())
+        .unwrap()
+        .control
+        .checkpoint()
+        .is_ok());
 }

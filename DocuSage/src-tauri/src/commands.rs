@@ -462,20 +462,41 @@ pub fn get_allowed_extensions() -> Vec<String> {
         .collect()
 }
 
-/// Multi-format document ingestion: validate -> cached spawn_blocking extract ->
-/// sentence/token-aware chunk -> local SQLite FTS5 upsert.
+#[tauri::command]
+pub fn control_index_job(
+    state: tauri::State<'_, AppState>,
+    file_path: String,
+    action: String,
+) -> Result<(), String> {
+    let key = state
+        .picks
+        .lock()
+        .unwrap()
+        .get(&file_path)
+        .cloned()
+        .unwrap_or(file_path);
+    state.jobs.update(&key, &action)
+}
+
+/// One extractor at a time, with independently cancellable publications.
 #[tauri::command]
 pub async fn ingest_document(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<IngestResult, String> {
-    use tauri_plugin_fs::FsExt;
+    let pick = state.picks.lock().unwrap().get(&file_path).cloned();
+    let key = pick.clone().unwrap_or_else(|| file_path.clone());
+    let ticket = state.jobs.begin(key.clone())?;
+    let control = ticket.control.clone();
+    let publication = state.publication.clone();
     let _writer = state.imports.lock().await;
     let store = vector_store_for(&app)?;
-    let picked = app.fs_scope().is_allowed(&file_path);
+    let picked = pick.is_some();
+    let picks = state.picks.clone();
     let cfg = state.rag_config.read().unwrap().clone();
     let result = tokio::task::spawn_blocking(move || {
+        control.checkpoint()?;
         let docs = store.list_documents()?;
         if !picked
             && !docs
@@ -487,7 +508,7 @@ pub async fn ingest_document(
             );
         }
         let source_path = canonical_source(&file_path);
-        if !picked && source_path != file_path {
+        if source_path != key {
             return Err("Choose the redirected file again".into());
         }
         let file_name = std::path::Path::new(&source_path)
@@ -495,9 +516,32 @@ pub async fn ingest_document(
             .ok_or("Missing filename")?
             .to_string_lossy()
             .into_owned();
-        let data = Publication::extract(&source_path, &cfg)?;
+        let data = Publication::extract_with(&source_path, &cfg, |page, total| {
+            control.checkpoint()?;
+            let stage = if total == 1 && page == 0 {
+                "publishing"
+            } else {
+                "extracting"
+            };
+            let _ = app.emit(
+                "index-progress",
+                serde_json::json!({"filePath":file_path,"page":page,"total":total,"stage":stage}),
+            );
+            Ok(())
+        })?;
         if crate::services::index_jobs::digest(&source_path)? != data.digest {
             return Err("File changed during import. Retry.".into());
+        }
+        control.checkpoint()?;
+        let _publication = publication.lock().unwrap();
+        control.ensure_active()?;
+        let authorized = if picked {
+            picks.lock().unwrap().get(&file_path) == Some(&source_path)
+        } else {
+            store.has_document(&source_path)?
+        };
+        if !authorized || canonical_source(&file_path) != source_path {
+            return Err("Choose the file again".into());
         }
         let id = if let Some(existing) = docs
             .iter()
@@ -558,14 +602,27 @@ pub async fn delete_document(
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<(), String> {
-    let _writer = state.imports.lock().await;
+    let canonical = state
+        .picks
+        .lock()
+        .unwrap()
+        .get(&file_path)
+        .cloned()
+        .unwrap_or(file_path);
+    let _ = state.jobs.update(&canonical, "cancel");
     state.invalidate_plans();
-    let canonical = file_path;
+    let publication = state.publication.clone();
+    let picks = state.picks.clone();
     state.doc_cache.invalidate(std::path::Path::new(&canonical));
     let store = vector_store_for(&app)?;
-    tokio::task::spawn_blocking(move || store.delete_document(&canonical))
-        .await
-        .map_err(|e| format!("Delete document task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let _publication = publication.lock().unwrap();
+        store.delete_document(&canonical)?;
+        picks.lock().unwrap().retain(|_, v| v != &canonical);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Delete document task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -771,6 +828,7 @@ pub async fn restart_ai_engine(
     res
 }
 
+#[cfg(test)]
 fn sha256_from_header(value: &str) -> Option<String> {
     let trimmed = value.trim().trim_start_matches("W/").trim_matches('"');
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {

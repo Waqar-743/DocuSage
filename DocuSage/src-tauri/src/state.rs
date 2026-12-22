@@ -81,6 +81,9 @@ impl RagConfig {
 pub struct AppState {
     pub generation: std::sync::atomic::AtomicU64,
     pub plans: Mutex<HashMap<String, crate::commands::Pending>>,
+    pub picks: std::sync::Arc<Mutex<HashMap<String, String>>>,
+    pub jobs: crate::services::index_jobs::Jobs,
+    pub publication: std::sync::Arc<Mutex<()>>,
     pub imports: tokio::sync::Mutex<()>,
 
     pub offline: std::sync::atomic::AtomicBool,
@@ -120,6 +123,9 @@ impl AppState {
         Self {
             generation: 0.into(),
             plans: Mutex::default(),
+            picks: Default::default(),
+            jobs: Default::default(),
+            publication: Default::default(),
             imports: tokio::sync::Mutex::new(()),
 
             offline: false.into(),

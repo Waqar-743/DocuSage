@@ -181,6 +181,17 @@ pub fn run() {
                     .map_err(|e| e.to_string())? = config.lexical();
             }
             app.state::<AppState>().offline.store(app.path().app_config_dir()?.join("strict-offline").try_exists()?,std::sync::atomic::Ordering::SeqCst);
+            use tauri_plugin_fs::FsExt;
+            let picks=app.state::<AppState>().picks.clone();
+            app.fs_scope().listen(move |event|{
+                if let tauri::fs::Event::PathAllowed(path)=event{
+                    if path.is_file(){
+                        if let Ok(canonical)=path.canonicalize(){
+                            picks.lock().unwrap().insert(path.to_string_lossy().into_owned(),canonical.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            });
             assistant::setup(app)
         })
         .on_window_event(assistant::handle_window_event)
@@ -213,7 +224,7 @@ pub fn run() {
             commands::get_allowed_extensions,
             commands::checkpoint_chats,commands::recover_chats,commands::search_history,
             commands::compare_documents,commands::search_passages,commands::read_evidence,
-            commands::ingest_document,
+            commands::control_index_job,commands::ingest_document,
             commands::delete_document,
             commands::list_indexed_documents,
             commands::get_local_runtime_status,
