@@ -43,6 +43,12 @@ type UiState = {
   /** Passage to scroll to and highlight in the Sources panel. */
   sourcesFocusIndex: number | null;
   isDraggingFiles: boolean;
+  /** Search window: find passages in files, or compare two files. */
+  filesView: 'find' | 'compare' | null;
+  /** Passage open in the reader. */
+  readerId: string | null;
+  /** File waiting for the user to confirm its removal. */
+  removeFilePath: string | null;
   toasts: ToastItem[];
 
   hydrateAssistant: () => Promise<void>;
@@ -68,6 +74,9 @@ type UiState = {
   setRagDebugOpen: (open: boolean) => void;
   openSources: (requestId: string | null, index?: number | null) => void;
   setDraggingFiles: (dragging: boolean) => void;
+  setFilesView: (view: 'find' | 'compare' | null) => void;
+  setReaderId: (id: string | null) => void;
+  setRemoveFilePath: (path: string | null) => void;
   pushToast: (kind: ToastItem['kind'], message: string, opts?: PushToastOptions) => void;
   dismissToast: (id: string) => void;
 };
@@ -110,6 +119,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   sourcesRequestId: null,
   sourcesFocusIndex: null,
   isDraggingFiles: false,
+  filesView: null,
+  readerId: null,
+  removeFilePath: null,
   toasts: [],
 
   hydrateAssistant: async () => {
@@ -241,6 +253,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   openSources: (sourcesRequestId, index = null) =>
     set({ ragDebugOpen: true, sourcesRequestId, sourcesFocusIndex: index }),
   setDraggingFiles: (isDraggingFiles) => set({ isDraggingFiles }),
+  setFilesView: (filesView) => set({ filesView }),
+  setReaderId: (readerId) => set({ readerId }),
+  setRemoveFilePath: (removeFilePath) => set({ removeFilePath }),
 
   pushToast: (kind, message, opts) => {
     const dedupeKey = opts?.dedupeKey ?? `${kind}:${message.trim()}`;
