@@ -20,6 +20,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Waqar-743/DocuSage/releases">
+    <img src="https://img.shields.io/github/downloads/Waqar-743/DocuSage/total?style=for-the-badge&label=Total%20downloads&color=2436B8" alt="Total downloads" />
+  </a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Tauri-v2-132f5f?logo=tauri&logoColor=white" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/React-19-168263?logo=react&logoColor=white" alt="React 19" />
   <img src="https://img.shields.io/badge/Rust-2021-17181b?logo=rust&logoColor=white" alt="Rust 2021" />
