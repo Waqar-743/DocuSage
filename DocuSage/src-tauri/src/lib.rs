@@ -1,3 +1,9 @@
+// Tauri already injects the manifest into binaries. Add it separately only
+// to the library test executable so Common Controls v6 is available there.
+#[cfg(all(test, target_os = "windows", target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "-bundle")]
+extern "C" {}
+
 pub mod assistant;
 pub mod commands;
 pub mod error;
@@ -178,12 +184,26 @@ pub fn run() {
                 *app.state::<AppState>()
                     .rag_config
                     .write()
-                    .map_err(|e| e.to_string())? = config;
+                    .map_err(|e| e.to_string())? = config.lexical();
             }
+            app.state::<AppState>().offline.store(app.path().app_config_dir()?.join("strict-offline").try_exists()?,std::sync::atomic::Ordering::SeqCst);
+            use tauri_plugin_fs::FsExt;
+            let picks=app.state::<AppState>().picks.clone();
+            app.fs_scope().listen(move |event|{
+                if let tauri::fs::Event::PathAllowed(path)=event{
+                    if path.is_file(){
+                        if let Ok(canonical)=path.canonicalize(){
+                            picks.lock().unwrap().insert(path.to_string_lossy().into_owned(),canonical.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            });
             assistant::setup(app)
         })
         .on_window_event(assistant::handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            services::metrics::local_metrics,
+            commands::legacy_embedding_mode,
             assistant::get_assistant_status,
             assistant::save_assistant_settings,
             assistant::set_assistant_pinned,
@@ -202,6 +222,7 @@ pub fn run() {
             providers::set_active_ai_provider,
             providers::test_ai_provider_connection,
             providers::fetch_ai_provider_models,
+            commands::prepare_chat,commands::confirm_chat,commands::get_network_mode,commands::set_network_mode,commands::open_external,
             commands::chat_send,
             commands::chat_general,
             commands::chat_rag,
@@ -209,7 +230,11 @@ pub fn run() {
             commands::chat_cloud_rag,
             commands::stop_chat,
             commands::get_allowed_extensions,
-            commands::ingest_document,
+            commands::checkpoint_chats,commands::recover_chats,commands::search_history,
+            commands::workspace_health,commands::history_page,
+            commands::compare_documents,commands::search_passages,commands::read_evidence,
+            commands::read_evidence_context,
+            commands::control_index_job,commands::ingest_document,
             commands::delete_document,
             commands::list_indexed_documents,
             commands::get_local_runtime_status,

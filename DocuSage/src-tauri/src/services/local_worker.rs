@@ -6,7 +6,7 @@
 //! or JavaScript `try/catch`. Running `llama.cpp` inside a child process spawned
 //! from the same `docusage` executable (`--local-engine-worker`) guarantees that
 //! a native fault terminates only the worker—never the DocuSage desktop UI—and
-//! lets the parent capture the exact OS exit code, stderr, and last flushed FFI
+//! lets the parent capture the exact OS exit code and last flushed FFI
 //! stage from `local-engine.log`.
 
 use std::io::{BufRead, Write};
@@ -27,7 +27,6 @@ use crate::services::local_log;
 pub const WORKER_ARG: &str = "--local-engine-worker";
 pub const SELFTEST_ARG: &str = "--local-engine-selftest";
 const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
-const MAX_STDERR_LINES: usize = 40;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -67,6 +66,8 @@ enum WorkerEvent {
         text: String,
     },
     Done {
+        render_us: u64,
+        prefill_us: u64,
         reply: String,
         stopped: bool,
         generated_tokens: usize,
@@ -163,13 +164,14 @@ pub fn run_worker_from_env() -> i32 {
                         options.threads = threads;
                         options.use_mmap = use_mmap;
 
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            local_engine::load_model_from_disk(
-                                &model_name,
-                                Path::new(&model_path),
-                                options,
-                            )
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                local_engine::load_model_from_disk(
+                                    &model_name,
+                                    Path::new(&model_path),
+                                    options,
+                                )
+                            }));
 
                         let mut lock = stdout.lock();
                         match outcome {
@@ -185,17 +187,15 @@ pub fn run_worker_from_env() -> i32 {
                             Ok(Err(message)) => {
                                 emit_event(&mut lock, &WorkerEvent::Error { message });
                             }
-                            Err(payload) => {
-                                let msg = payload
-                                    .downcast_ref::<&str>()
-                                    .copied()
-                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                    .unwrap_or("unexpected panic during model load");
+                            Err(_) => {
+                                let msg = "unexpected panic during model load";
                                 local_log::log_line("worker_panic", msg);
                                 emit_event(
                                     &mut lock,
                                     &WorkerEvent::Error {
-                                        message: format!("Local engine panicked while loading model: {msg}"),
+                                        message: format!(
+                                            "Local engine panicked while loading model: {msg}"
+                                        ),
                                     },
                                 );
                             }
@@ -213,17 +213,18 @@ pub fn run_worker_from_env() -> i32 {
                             continue;
                         };
 
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            model.generate_streaming(&req, &cancel, |tok| {
-                                let mut lock = stdout.lock();
-                                emit_event(
-                                    &mut lock,
-                                    &WorkerEvent::Token {
-                                        text: tok.to_string(),
-                                    },
-                                );
-                            })
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                model.generate_streaming(&req, &cancel, |tok| {
+                                    let mut lock = stdout.lock();
+                                    emit_event(
+                                        &mut lock,
+                                        &WorkerEvent::Token {
+                                            text: tok.to_string(),
+                                        },
+                                    );
+                                })
+                            }));
 
                         if let Ok(mut guard) = active_cancel_worker.lock() {
                             *guard = None;
@@ -235,6 +236,8 @@ pub fn run_worker_from_env() -> i32 {
                                 emit_event(
                                     &mut lock,
                                     &WorkerEvent::Done {
+                                        render_us: output.render_us,
+                                        prefill_us: output.prefill_us,
                                         reply: output.reply,
                                         stopped: output.stopped,
                                         generated_tokens: output.generated_tokens,
@@ -245,25 +248,20 @@ pub fn run_worker_from_env() -> i32 {
                             Ok(Err(message)) => {
                                 emit_event(&mut lock, &WorkerEvent::Error { message });
                             }
-                            Err(payload) => {
-                                let msg = payload
-                                    .downcast_ref::<&str>()
-                                    .copied()
-                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                    .unwrap_or("unexpected panic during generation");
+                            Err(_) => {
+                                let msg = "unexpected panic during generation";
                                 local_log::log_line("worker_panic", msg);
-                                loaded = None;
-                                emit_event(
-                                    &mut lock,
-                                    &WorkerEvent::Error {
-                                        message: format!("Local engine panicked while generating: {msg}"),
-                                    },
-                                );
+                                // A panicked native context cannot be reused. EOF tells the
+                                // supervisor to discard the slot and clear loaded metadata.
+                                std::process::exit(2);
                             }
                         }
                     }
                     InferenceCmd::Shutdown => {
-                        local_log::log_line("worker_shutdown", "unloading model and exiting cleanly");
+                        local_log::log_line(
+                            "worker_shutdown",
+                            "unloading model and exiting cleanly",
+                        );
                         drop(loaded.take());
                         break;
                     }
@@ -350,8 +348,8 @@ pub fn run_worker_from_env() -> i32 {
                 let _ = cmd_tx.send(InferenceCmd::Shutdown);
                 break;
             }
-            Err(e) => {
-                local_log::log_line("worker_ipc_err", &format!("invalid request: {e}"));
+            Err(_) => {
+                local_log::log_line("worker_ipc_err", "invalid request");
             }
         }
     }
@@ -372,7 +370,6 @@ pub struct SupervisedWorker {
     pid: Option<u32>,
     stdin: ChildStdin,
     stdout_lines: Lines<BufReader<ChildStdout>>,
-    stderr_buf: Arc<Mutex<Vec<String>>>,
     log_path: PathBuf,
     alive: bool,
 }
@@ -383,11 +380,18 @@ impl SupervisedWorker {
             .map_err(|e| format!("Could not resolve DocuSage executable path: {e}"))?;
 
         let mut cmd = Command::new(&exe);
-        cmd.arg(WORKER_ARG)
-            .env(local_log::ENV_ENGINE_LOG_PATH, &log_path)
+        cmd.arg(WORKER_ARG);
+        let mut worker = Self::launch(cmd, log_path)?;
+        worker.wait_ready().await?;
+        Ok(worker)
+    }
+
+    fn launch(mut cmd: Command, log_path: PathBuf) -> Result<Self, String> {
+        cmd.env(local_log::ENV_ENGINE_LOG_PATH, &log_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // Panic hooks and native stderr can include prompt content.
+            .stderr(Stdio::null())
             .kill_on_drop(true);
 
         #[cfg(target_os = "windows")]
@@ -409,57 +413,29 @@ impl SupervisedWorker {
             .stdout
             .take()
             .ok_or_else(|| "Worker stdout pipe unavailable.".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "Worker stderr pipe unavailable.".to_string())?;
-
-        let stderr_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buf_clone = stderr_buf.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(mut buf) = stderr_buf_clone.lock() {
-                    buf.push(trimmed.to_string());
-                    if buf.len() > MAX_STDERR_LINES {
-                        buf.remove(0);
-                    }
-                }
-            }
-        });
-
-        let mut worker = Self {
+        Ok(Self {
             child,
             pid,
             stdin,
             stdout_lines: BufReader::new(stdout).lines(),
-            stderr_buf,
             log_path,
             alive: true,
-        };
+        })
+    }
 
-        let ready_line = tokio::time::timeout(
-            Duration::from_secs(15),
-            worker.stdout_lines.next_line(),
-        )
-        .await
-        .map_err(|_| {
-            "Isolated local AI worker timed out during startup.".to_string()
-        })?;
+    async fn wait_ready(&mut self) -> Result<(), String> {
+        let ready_line =
+            tokio::time::timeout(Duration::from_secs(15), self.stdout_lines.next_line())
+                .await
+                .map_err(|_| "Isolated local AI worker timed out during startup.".to_string())?;
 
         match ready_line {
             Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
-                Ok(WorkerEvent::Ready { .. }) => Ok(worker),
+                Ok(WorkerEvent::Ready { .. }) => Ok(()),
                 Ok(WorkerEvent::Error { message }) => Err(message),
-                other => Err(format!(
-                    "Unexpected startup handshake from local AI worker: {other:?}"
-                )),
+                _ => Err("Unexpected startup handshake from local AI worker.".into()),
             },
-            Ok(None) => Err(worker.collect_crash_report("starting worker").await),
+            Ok(None) => Err(self.collect_crash_report("starting worker").await),
             Err(e) => Err(format!("Failed reading worker startup handshake: {e}")),
         }
     }
@@ -495,22 +471,6 @@ impl SupervisedWorker {
         };
 
         let last_stage = local_log::last_stage_for_pid(&self.log_path, self.pid);
-        let stderr_tail = self
-            .stderr_buf
-            .lock()
-            .ok()
-            .map(|b| {
-                b.iter()
-                    .rev()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            })
-            .unwrap_or_default();
 
         let mut parts = vec![format!(
             "Local AI worker exited unexpectedly while {phase} ({exit_desc}). DocuSage stayed safe."
@@ -518,12 +478,9 @@ impl SupervisedWorker {
         if let Some(stage) = last_stage {
             parts.push(format!("Last engine step: {stage}"));
         }
-        if !stderr_tail.is_empty() {
-            parts.push(format!("Worker stderr: {stderr_tail}"));
-        }
         parts.push(format!("Diagnostic log: {}", self.log_path.display()));
         let report = parts.join(" ");
-        local_log::log_line("supervisor_crash_report", &report);
+        local_log::log_line_at(&self.log_path, "supervisor_crash_report", &report);
         report
     }
 
@@ -559,14 +516,14 @@ impl SupervisedWorker {
                     "{message} (Diagnostic log: {})",
                     self.log_path.display()
                 )),
-                other => Err(format!(
-                    "Unexpected response while loading {model_name}: {other:?}"
-                )),
+                _ => Err(format!("Unexpected response while loading {model_name}.")),
             },
             Ok(None) => Err(self
                 .collect_crash_report(&format!("loading {model_name}"))
                 .await),
-            Err(e) => Err(format!("Lost connection to local AI worker while loading {model_name}: {e}")),
+            Err(e) => Err(format!(
+                "Lost connection to local AI worker while loading {model_name}: {e}"
+            )),
         }
     }
 
@@ -576,7 +533,7 @@ impl SupervisedWorker {
         cancel: &CancellationToken,
         mut on_token: impl FnMut(&str),
     ) -> Result<WorkerGenerateOutcome, String> {
-        self.send_request(&WorkerRequest::Generate {
+        let generate = WorkerRequest::Generate {
             system_prompt: req.system_prompt.clone(),
             history: req.history.clone(),
             user_message: req.user_message.clone(),
@@ -584,36 +541,49 @@ impl SupervisedWorker {
             temperature: req.temperature,
             top_p: req.top_p,
             enable_thinking: req.enable_thinking,
-        })
-        .await?;
+        };
+        // A cancelled partial JSON write cannot be reused for a later request.
+        let sent = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Err("Cancelled".to_string()),
+            result=tokio::time::timeout(Duration::from_secs(10),self.send_request(&generate))=>
+                result.unwrap_or_else(|_| Err("Local worker input timed out".into())),
+        };
+        if let Err(e) = sent {
+            self.reap().await;
+            return Err(e);
+        }
 
-        let mut cancel_sent = false;
+        let mut first = Some(std::time::Instant::now());
+        let mut idle = tokio::time::Instant::now() + Duration::from_secs(120);
+        let mut cancel_deadline = None;
         loop {
-            let line_res = if cancel_sent {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    self.stdout_lines.next_line(),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => {
-                        let _ = self.child.start_kill();
-                        self.alive = false;
+            let line_res = if let Some(deadline) = cancel_deadline {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        self.reap().await;
                         return Ok(WorkerGenerateOutcome {
                             reply: String::new(),
                             stopped: true,
                             generated_tokens: 0,
                             duration_ms: 0,
                         });
-                    }
+                    },
+                    line = self.stdout_lines.next_line() => line,
                 }
             } else {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
-                        cancel_sent = true;
-                        let _ = self.send_request(&WorkerRequest::Cancel).await;
+                        let deadline=tokio::time::Instant::now()+Duration::from_secs(3);
+                        cancel_deadline=Some(deadline);
+                        let _ = tokio::time::timeout_at(deadline,self.send_request(&WorkerRequest::Cancel)).await;
                         continue;
+                    }
+                    _ = tokio::time::sleep_until(idle) => {
+                        self.reap().await;
+                        return Err("Local worker stopped responding. Retry to reload the model.".into());
                     }
                     res = self.stdout_lines.next_line() => res,
                 }
@@ -622,17 +592,36 @@ impl SupervisedWorker {
             match line_res {
                 Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
                     Ok(WorkerEvent::Token { text }) => {
-                        on_token(&text);
+                        if !text.is_empty() {
+                            idle = tokio::time::Instant::now() + Duration::from_secs(45);
+                        }
+                        if !text.is_empty() && !cancel.is_cancelled() {
+                            if let Some(start) = first.take() {
+                                super::metrics::record(
+                                    "workerFirstToken",
+                                    start.elapsed().as_micros() as u64,
+                                );
+                            }
+                        }
+                        if !cancel.is_cancelled() {
+                            on_token(&text);
+                        }
                     }
                     Ok(WorkerEvent::Done {
+                        render_us,
+                        prefill_us,
                         reply,
                         stopped,
                         generated_tokens,
                         duration_ms,
                     }) => {
+                        if !stopped && !cancel.is_cancelled() {
+                            super::metrics::record("workerRender", render_us);
+                            super::metrics::record("workerPrefill", prefill_us);
+                        }
                         return Ok(WorkerGenerateOutcome {
                             reply,
-                            stopped,
+                            stopped: stopped || cancel.is_cancelled(),
                             generated_tokens,
                             duration_ms,
                         });
@@ -658,13 +647,22 @@ impl SupervisedWorker {
         }
     }
 
-    pub async fn shutdown(mut self) {
-        if self.alive {
-            let _ = self.send_request(&WorkerRequest::Shutdown).await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        }
+    async fn reap(&mut self) {
         let _ = self.child.start_kill();
         self.alive = false;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+    }
+
+    pub async fn shutdown(mut self) {
+        if self.alive {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.send_request(&WorkerRequest::Shutdown),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        }
+        self.reap().await;
     }
 }
 
@@ -762,13 +760,14 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
             log_path.display()
         );
 
-        let (mut worker, loaded) = match spawn_and_load_with_fallback(gguf_path, None, log_path.clone()).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("SELFTEST_FAIL (load): {err}");
-                return 1;
-            }
-        };
+        let (mut worker, loaded) =
+            match spawn_and_load_with_fallback(gguf_path, None, log_path.clone()).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("SELFTEST_FAIL (load): {err}");
+                    return 1;
+                }
+            };
 
         println!(
             "Loaded OK: {} (ctx={}, threads={})",
@@ -778,7 +777,8 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
         let req = GenerationRequest {
             system_prompt: "You are a concise assistant.".to_string(),
             history: Vec::new(),
-            user_message: "Reply in one short sentence confirming local offline inference works.".to_string(),
+            user_message: "Reply in one short sentence confirming local offline inference works."
+                .to_string(),
             max_tokens: 48,
             temperature: 0.1,
             top_p: 0.95,
@@ -804,7 +804,11 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
                     "SELFTEST_PASS\n  Tokens:   {}\n  Duration: {} ms\n  Reply:    {}",
                     out.generated_tokens,
                     out.duration_ms,
-                    if out.reply.is_empty() { &streamed } else { &out.reply }
+                    if out.reply.is_empty() {
+                        &streamed
+                    } else {
+                        &out.reply
+                    }
                 );
                 0
             }
@@ -819,6 +823,79 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supervisor_discards_crashed_and_unresponsive_children() {
+        const CHILD: &str = "DOCUSAGE_TEST_STUCK_WORKER";
+        const PRIVATE: &str = "private fixture text";
+        if let Ok(mode) = std::env::var(CHILD) {
+            // Only the child sees this flag. No native model or network is involved.
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            assert!(line.contains(PRIVATE));
+            eprintln!("{PRIVATE}");
+            if mode == "crash" {
+                std::process::exit(17);
+            }
+            let mut out = std::io::stdout().lock();
+            writeln!(out).unwrap(); // End the test runner's status line.
+            for text in ["first", "late"] {
+                emit_event(&mut out, &WorkerEvent::Token { text: text.into() });
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(1);
+        }
+
+        let request = GenerationRequest {
+            system_prompt: String::new(),
+            history: vec![],
+            user_message: PRIVATE.into(),
+            max_tokens: 32,
+            temperature: 0.1,
+            top_p: 0.95,
+            enable_thinking: false,
+        };
+        for mode in ["crash", "hang"] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "services::local_worker::tests::supervisor_discards_crashed_and_unresponsive_children",
+                "--nocapture",
+            ])
+            .env(CHILD, mode);
+            let path = std::env::temp_dir().join(format!("{}.log", uuid::Uuid::new_v4()));
+            let mut worker = SupervisedWorker::launch(cmd, path.clone()).unwrap();
+            let pid = worker.pid.unwrap();
+            std::fs::write(
+                &path,
+                format!("[time] [pid={pid}] [prompt_decode] {PRIVATE}"),
+            )
+            .unwrap();
+            let cancel = CancellationToken::new();
+            let mut output = String::new();
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                worker.generate_streaming(&request, &cancel, |text| {
+                    output.push_str(text);
+                    cancel.cancel();
+                }),
+            )
+            .await
+            .expect("worker cancellation exceeded deadline");
+            std::fs::remove_file(path).unwrap();
+            assert!(!worker.is_alive());
+            assert!(worker.child.try_wait().unwrap().is_some());
+            if mode == "crash" {
+                let report = result.unwrap_err();
+                assert!(report.contains("exit code 17"), "{report}");
+                assert!(report.contains("prompt_decode"));
+                assert!(!report.contains(PRIVATE));
+            } else {
+                assert!(result.unwrap().stopped);
+                assert_eq!(output, "first");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn rejects_corrupt_gguf_before_spawning_worker() {

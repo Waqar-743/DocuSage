@@ -8,18 +8,14 @@ use tauri::{Emitter, Manager};
 
 use crate::providers::{api_key_for, resolve_provider, AiProviderKind};
 use crate::services::ai_client::{stream_chat_completion, ChatMessage};
-use crate::services::context_engine::{
-    context_appendix, prepare_context, resolve_vector_db_path, ContextTelemetry,
-};
-use crate::services::document_pipeline::{
-    canonical_source, chunk_text_tokens, estimate_tokens, read_document_text_cached,
-    ALLOWED_EXTENSIONS,
-};
-use crate::services::embedding::embed_texts;
+use crate::services::context_engine::{prepare_context, resolve_vector_db_path, ContextTelemetry};
+use crate::services::document_pipeline::{canonical_source, ALLOWED_EXTENSIONS};
+use crate::services::index_jobs::{Evidence, Publication};
 use crate::services::local_runtime::{
     read_persisted_local_state, write_persisted_local_state, LocalRuntimeStatus,
 };
-use crate::services::vector_store::{ChunkInput, IndexedDocument, VectorStore};
+use crate::services::metrics::Timer;
+use crate::services::vector_store::{IndexedDocument, VectorStore};
 use crate::state::{AppState, RagConfig};
 
 #[derive(Serialize, Clone)]
@@ -65,6 +61,9 @@ pub struct LocalModelTestResult {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestResult {
+    pub id: String,
+    pub revision_id: String,
+    pub partial_pages: Vec<u32>,
     pub file_name: String,
     pub chunk_count: usize,
     pub char_count: usize,
@@ -73,7 +72,7 @@ pub struct IngestResult {
     pub embedding_model: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSendRequest {
     pub prompt: String,
@@ -98,23 +97,229 @@ fn vector_store_for(app: &tauri::AppHandle) -> Result<VectorStore, String> {
     Ok(VectorStore::new(path))
 }
 
-/// Unified Smart Context streaming chat command supporting ALL providers (Built-in Local GGUF,
-/// Ollama, LM Studio, Gemini, OpenAI, Anthropic, OpenRouter, Custom OpenAI-compatible)
-/// and concurrent Model Compare streams.
+use crate::providers::AiProviderConfig;
+use crate::services::ai_client::{chat_payload, effective_model, Payload};
+use crate::services::context_engine::PreparedContext;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPlan {
+    plan_id: String,
+    request_id: String,
+    destination: String,
+    model: String,
+    prompt: String,
+    history: Vec<ChatMessage>,
+    system_prompt: String,
+    expires_at: u64,
+    telemetry: ContextTelemetry,
+}
+pub struct Pending {
+    generation: u64,
+    req: ChatSendRequest,
+    fingerprint: Vec<u8>,
+    until: std::time::Instant,
+}
+
+fn render(
+    provider: &AiProviderConfig,
+    req: &ChatSendRequest,
+    context: &PreparedContext,
+) -> Result<(Payload, Vec<u8>), String> {
+    use sha2::{Digest, Sha256};
+    let payload = chat_payload(
+        provider,
+        req.model_override.as_deref(),
+        &context.system_prompt,
+        &req.history,
+        &req.prompt,
+        !req.attached_paths.is_empty(),
+    )?;
+    let mut digest = Sha256::new();
+    digest.update(
+        serde_json::to_vec(&(provider, req, &context.telemetry, &payload.url))
+            .map_err(|e| e.to_string())?,
+    );
+    digest.update(&payload.body);
+    Ok((payload, digest.finalize().to_vec()))
+}
+
+fn take_plan(state: &AppState, id: &str) -> Result<Pending, String> {
+    state
+        .plans
+        .lock()
+        .unwrap()
+        .remove(id)
+        .ok_or_else(|| "Review expired or already used".into())
+}
+
+fn approved_payload(
+    state: &AppState,
+    provider: &AiProviderConfig,
+    req: &ChatSendRequest,
+    prepared: &PreparedContext,
+    approval: Option<(Pending, bool)>,
+) -> Result<Payload, String> {
+    state.online()?;
+    let (plan, full) = approval.ok_or("Remote review required")?;
+    let (payload, digest) = render(provider, req, prepared)?;
+    if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+        || plan.until <= std::time::Instant::now()
+        || plan.fingerprint != digest
+        || (!full
+            && (prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full
+                || prepared.telemetry.scope.iter().any(|d| d.full_text)))
+    {
+        return Err("Review changed or expired. Review the payload again.".into());
+    }
+    Ok(payload)
+}
+
+async fn context(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    req: &ChatSendRequest,
+    local: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<PreparedContext, String> {
+    let mut config = state.rag_config.read().unwrap().clone().lexical();
+    config.validate()?;
+    if !req.attached_paths.is_empty() {
+        let window = if local {
+            state.local_runtime.context_length().unwrap_or(2048)
+        } else {
+            8192
+        };
+        config.token_budget = crate::services::context_budget::passage_limit(
+            window,
+            &req.prompt,
+            config.token_budget,
+        )?;
+    }
+    let store = vector_store_for(app)?.cancellable(cancel);
+    prepare_context(
+        &req.request_id,
+        &req.prompt,
+        &req.attached_paths,
+        &config,
+        &state.doc_cache,
+        &store,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn prepare_chat(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    mut req: ChatSendRequest,
+) -> Result<ChatPlan, String> {
+    state.online()?;
+    let handle = state.register_request(&req.request_id)?;
+    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    if provider.provider == AiProviderKind::Local {
+        return Err("Local calls use chat_send".into());
+    }
+    let model = effective_model(&provider, req.model_override.as_deref())?;
+    let prepared = context(&app, &state, &req, false, handle.token.clone()).await?;
+    crate::services::context_budget::remote_history(
+        &mut req.history,
+        &prepared.system_prompt,
+        &req.prompt,
+    )?;
+    let (payload, fingerprint) = render(&provider, &req, &prepared)?;
+    let destination = payload.url;
+    let plan_id = uuid::Uuid::new_v4().to_string();
+    let mut plans = state.plans.lock().unwrap();
+    plans.retain(|_, p| p.until > std::time::Instant::now() && p.req.request_id != req.request_id);
+    state.online()?;
+    if handle.token.is_cancelled() || plans.len() >= 16 {
+        return Err("Cancelled or too many pending reviews".into());
+    }
+    plans.insert(
+        plan_id.clone(),
+        Pending {
+            generation,
+            fingerprint,
+            req: req.clone(),
+            until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        },
+    );
+    Ok(ChatPlan {
+        plan_id,
+        request_id: req.request_id,
+        destination,
+        model,
+        prompt: req.prompt,
+        history: req.history,
+        system_prompt: prepared.system_prompt,
+        telemetry: prepared.telemetry,
+        expires_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+            + 60000,
+    })
+}
+
+#[tauri::command]
+pub async fn confirm_chat(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    plan_id: String,
+    approve_full: bool,
+) -> Result<ChatSendResponse, String> {
+    let plan = take_plan(&state, &plan_id)?;
+    execute(app, state, plan.req.clone(), Some((plan, approve_full))).await
+}
+
 #[tauri::command]
 pub async fn chat_send(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     req: ChatSendRequest,
 ) -> Result<ChatSendResponse, String> {
-    let handle = state.register_request(&req.request_id)?;
-    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
-    let api_key = api_key_for(&provider)?;
+    execute(app, state, req, None).await
+}
 
+async fn execute(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    req: ChatSendRequest,
+    approval: Option<(Pending, bool)>,
+) -> Result<ChatSendResponse, String> {
+    let handle = state.register_request(&req.request_id)?;
+    let mut events =
+        crate::services::ai_client::ChatEvents::new(&app, &req.request_id, handle.token.clone());
+    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let is_local = provider.provider == AiProviderKind::Local;
+    if is_local == approval.is_some() {
+        return Err("Provider changed or remote review required".into());
+    }
+    let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local,handle.token.clone())=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
+    if handle.token.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    if is_local {
+        let _ = app.emit("chat-context", &prepared.telemetry);
+    }
     if is_local && !state.local_runtime.is_chat_loaded().await {
+        let _timer = Timer::start("workerLoad");
         // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
-        if let Err(err) = load_model(app.clone(), state.clone(), None).await {
+        let load = tokio::select! {
+            result=load_model(app.clone(),state.clone(),None)=>result,
+            _=handle.token.cancelled()=>{
+                let mut persisted=read_persisted_local_state(&app);
+                persisted.loading_in_progress=None;
+                write_persisted_local_state(&app,&persisted);
+                return Err("Cancelled".into())
+            }
+        };
+        if let Err(err) = load {
             if state.has_active_downloads() && err.contains("No downloaded GGUF models") {
                 return Err(
                     "Your local model is still downloading. Wait for the download on the main banner to finish, or switch to a cloud model."
@@ -123,96 +328,71 @@ pub async fn chat_send(
             }
             return Err(err);
         }
-    }
-
-    let rag_cfg = state
-        .rag_config
-        .read()
-        .map_err(|e| format!("rag_config lock: {e}"))?
-        .clone();
-
-    let store = vector_store_for(&app)?;
-
-    // Attempt query embedding only when documents are attached and we may run vector search.
-    let (query_vec, embed_model) = if !req.attached_paths.is_empty() {
-        let local_embed = state.local_runtime.embedding_base_url().await;
-        let query_list = vec![req.prompt.clone()];
-        if let Some(res) = embed_texts(
-            &state.http,
-            &rag_cfg.embedding,
-            &query_list,
-            local_embed,
-            Some(&provider),
-            Some(&api_key),
-        )
-        .await
-        {
-            (res.vectors.into_iter().next(), Some(res.model_id))
-        } else {
-            (None, None)
+        if !req.attached_paths.is_empty() {
+            let actual = context(&app, &state, &req, true, handle.token.clone()).await?;
+            if actual.telemetry.scope != prepared.telemetry.scope {
+                return Err("SourceUnavailable: sources changed while loading the model".into());
+            }
+            prepared = actual;
+            let _ = app.emit("chat-context", &prepared.telemetry);
         }
-    } else {
-        (None, None)
-    };
-
-    let prepared = prepare_context(
-        &req.request_id,
-        &req.prompt,
-        &req.attached_paths,
-        &rag_cfg,
-        &state.doc_cache,
-        &store,
-        query_vec.as_deref(),
-        embed_model.as_deref(),
-    )
-    .await;
-
-    // Emit live context telemetry immediately so the UI badge updates before the first token arrives.
-    let _ = app.emit("chat-context", &prepared.telemetry);
+    }
 
     let grounded = !req.attached_paths.is_empty();
     let (mut reply, stopped) = if is_local {
-        state
-            .local_runtime
-            .stream_chat(
-                &app,
-                &prepared.system_prompt,
-                &req.history,
-                &req.prompt,
-                &req.request_id,
-                provider.temperature,
-                grounded,
-                handle.token.clone(),
-            )
-            .await?
+        loop {
+            let outcome = state
+                .local_runtime
+                .stream_chat(
+                    &mut events,
+                    &prepared.system_prompt,
+                    &req.history,
+                    &req.prompt,
+                    provider.temperature,
+                    grounded,
+                    handle.token.clone(),
+                )
+                .await;
+            match outcome {
+                Err(ref e)
+                    if e.starts_with("BudgetExceeded:")
+                        && !handle.token.is_cancelled()
+                        && prepared.shrink() =>
+                {
+                    let _ = app.emit("chat-context", &prepared.telemetry);
+                }
+                other => break other?,
+            }
+        }
     } else {
+        let payload = approved_payload(&state, &provider, &req, &prepared, approval)?;
+        let _ = app.emit("chat-context", &prepared.telemetry);
+        let api_key = api_key_for(&provider)?;
+        state.online()?;
         stream_chat_completion(
-            &app,
+            &mut events,
             &state.http,
             &provider,
             &api_key,
-            None,
-            req.model_override.as_deref(),
-            &prepared.system_prompt,
-            &req.history,
-            &req.prompt,
-            &req.request_id,
-            grounded,
+            payload,
             handle.token.clone(),
         )
         .await?
     };
 
+    let stopped = stopped || handle.token.is_cancelled();
+    events.finish(stopped);
     if reply.is_empty() {
         reply = if stopped {
             "Generation stopped.".to_string()
         } else {
             "No response generated.".to_string()
         };
-    } else if rag_cfg.show_context && !stopped && !prepared.retrieved_chunks.is_empty() {
-        reply.push_str(&context_appendix(&prepared.retrieved_chunks));
     }
 
+    if !stopped {
+        crate::services::citations::mark(&reply, &mut prepared.telemetry);
+    }
     Ok(ChatSendResponse {
         reply,
         stopped,
@@ -322,123 +502,201 @@ pub async fn chat_cloud_rag(
 #[tauri::command]
 pub fn stop_chat(state: tauri::State<'_, AppState>, request_id: String) -> Result<(), String> {
     let _ = state.cancel_request(&request_id)?;
+    state
+        .plans
+        .lock()
+        .unwrap()
+        .retain(|_, p| !request_id.is_empty() && p.req.request_id != request_id);
     Ok(())
 }
 
 #[tauri::command]
 pub fn get_allowed_extensions() -> Vec<String> {
-    ALLOWED_EXTENSIONS.iter().map(|s| (*s).to_string()).collect()
+    ALLOWED_EXTENSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
-/// Multi-format document ingestion: validate -> cached spawn_blocking extract ->
-/// sentence/token-aware chunk -> optional pluggable embeddings -> SQLite FTS5 + Vector upsert.
+#[tauri::command]
+pub fn control_index_job(
+    state: tauri::State<'_, AppState>,
+    file_path: String,
+    action: String,
+) -> Result<(), String> {
+    let key = state
+        .picks
+        .lock()
+        .unwrap()
+        .get(&file_path)
+        .cloned()
+        .unwrap_or(file_path);
+    state.jobs.update(&key, &action)
+}
+
+/// One extractor at a time, with independently cancellable publications.
 #[tauri::command]
 pub async fn ingest_document(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<IngestResult, String> {
-    let (canonical, text_arc) = read_document_text_cached(&state.doc_cache, &file_path).await?;
-    let trimmed_len = text_arc.trim().len();
-    if trimmed_len == 0 {
-        return Err(format!(
-            "Extraction failed: 0 readable characters found in {}. If this is a scanned PDF, run OCR first.",
-            canonical.display()
-        ));
-    }
-
-    let char_count = text_arc.chars().count();
-    let source_path = canonical.to_string_lossy().into_owned();
-    let file_name = canonical
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| source_path.clone());
-
-    let rag_cfg = state
-        .rag_config
-        .read()
-        .map_err(|e| format!("rag_config lock: {e}"))?
-        .clone();
-
-    let text_for_chunking = text_arc.clone();
-    let (chunk_size, chunk_overlap) = (rag_cfg.chunk_size, rag_cfg.chunk_overlap);
-    let raw_chunks = tokio::task::spawn_blocking(move || {
-        chunk_text_tokens(&text_for_chunking, chunk_size, chunk_overlap)
-    })
-    .await
-    .map_err(|e| format!("Chunking task failed: {e}"))?;
-
-    if raw_chunks.is_empty() {
-        return Err("Chunking produced zero chunks.".into());
-    }
-
-    // Try pluggable embeddings (local llama-server / Ollama / Gemini / OpenAI).
-    // If unavailable or offline, seamlessly store FTS5-only chunks with zero error!
-    let active_provider = resolve_provider(&app, None).ok();
-    let active_key = active_provider
-        .as_ref()
-        .and_then(|p| api_key_for(p).ok());
-    let local_embed = state.local_runtime.embedding_base_url().await;
-
-    let embed_result = embed_texts(
-        &state.http,
-        &rag_cfg.embedding,
-        &raw_chunks,
-        local_embed,
-        active_provider.as_ref(),
-        active_key.as_deref(),
-    )
-    .await;
-
-    let (embedding_model, vectors): (Option<String>, Option<Vec<Vec<f32>>>) = match embed_result {
-        Some(res) => (Some(res.model_id), Some(res.vectors)),
-        None => (None, None),
+    let pick = state.picks.lock().unwrap().get(&file_path).cloned();
+    let key = pick.clone().unwrap_or_else(|| file_path.clone());
+    let ticket = state.jobs.begin(key.clone())?;
+    let control = ticket.control.clone();
+    let publication = state.publication.clone();
+    let _writer = tokio::select! {
+        guard = state.imports.lock() => guard,
+        _ = control.cancellation.cancelled() => return Err("Cancelled".into()),
     };
-    let has_embeddings = vectors.is_some();
-
-    let chunk_inputs: Vec<ChunkInput> = raw_chunks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, content)| {
-            let token_count = estimate_tokens(&content).max(1);
-            let embedding = vectors
-                .as_ref()
-                .and_then(|v| v.get(idx))
-                .cloned();
-            ChunkInput {
-                content,
-                chunk_index: idx,
-                token_count,
-                embedding,
-            }
-        })
-        .collect();
-    let chunk_count = chunk_inputs.len();
-
     let store = vector_store_for(&app)?;
-    let src_clone = source_path.clone();
-    let name_clone = file_name.clone();
-    let emb_clone = embedding_model.clone();
-    tokio::task::spawn_blocking(move || {
-        store.upsert_document(
-            &src_clone,
-            &name_clone,
-            char_count,
-            emb_clone.as_deref(),
-            &chunk_inputs,
-        )
+    let picked = pick.is_some();
+    let picks = state.picks.clone();
+    let cfg = state.rag_config.read().unwrap().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        control.checkpoint()?;
+        let docs = store.list_documents()?;
+        if !picked
+            && !docs
+                .iter()
+                .any(|d| d.path == file_path && d.revision_id.is_some())
+        {
+            return Err(
+                "SourceUnavailable: choose this file again in the native picker".to_string(),
+            );
+        }
+        let source_path = canonical_source(&file_path);
+        if source_path != key {
+            return Err("Choose the redirected file again".into());
+        }
+        let file_name = std::path::Path::new(&source_path)
+            .file_name()
+            .ok_or("Missing filename")?
+            .to_string_lossy()
+            .into_owned();
+        if let Some(doc) = docs
+            .iter()
+            .find(|d| d.path == source_path && d.revision_id.is_some())
+        {
+            let hash = crate::services::index_jobs::digest_with(
+                &source_path,
+                Some(&control.cancellation),
+            )?;
+            let revision = format!("v3-{}-{}-{hash}", cfg.chunk_size, cfg.chunk_overlap);
+            if doc.revision_id.as_ref() == Some(&revision) {
+                control.checkpoint()?;
+                let _publication = publication.lock().unwrap();
+                control.ensure_active()?;
+                if canonical_source(&file_path) != source_path
+                    || !store.has_document(&source_path)?
+                {
+                    return Err("Choose the file again".into());
+                }
+                return Ok(IngestResult {
+                    id: doc.id.clone(),
+                    revision_id: revision,
+                    partial_pages: doc.partial_pages.clone(),
+                    file_name,
+                    chunk_count: doc.chunk_count,
+                    char_count: doc.char_count,
+                    source_path,
+                    has_embeddings: false,
+                    embedding_model: None,
+                });
+            }
+        }
+        let data = Publication::extract_with(&source_path, &cfg, |page, total| {
+            control.checkpoint()?;
+            let stage = if total == 1 && page == 0 {
+                "publishing"
+            } else {
+                "extracting"
+            };
+            let _ = app.emit(
+                "index-progress",
+                serde_json::json!({"filePath":file_path,"page":page,"total":total,"stage":stage}),
+            );
+            Ok(())
+        })?;
+        if crate::services::index_jobs::digest_with(&source_path, Some(&control.cancellation))?
+            != data.digest
+        {
+            return Err("File changed during import. Retry.".into());
+        }
+        control.checkpoint()?;
+        let _publication = publication.lock().unwrap();
+        control.ensure_active()?;
+        let authorized = if picked {
+            picks.lock().unwrap().get(&file_path) == Some(&source_path)
+        } else {
+            store.has_document(&source_path)?
+        };
+        if !authorized || canonical_source(&file_path) != source_path {
+            return Err("Choose the file again".into());
+        }
+        let id = store.publish(&source_path, &file_name, &data)?;
+        Ok(IngestResult {
+            id,
+            revision_id: data.revision,
+            partial_pages: data.partial,
+            file_name,
+            chunk_count: data.chunks.len(),
+            char_count: data.chars,
+            source_path,
+            has_embeddings: false,
+            embedding_model: None,
+        })
     })
     .await
-    .map_err(|e| format!("Database write task failed: {e}"))??;
+    .map_err(|e| e.to_string())??;
+    state.invalidate_plans();
+    Ok(result)
+}
 
-    Ok(IngestResult {
-        file_name,
-        chunk_count,
-        char_count,
-        source_path,
-        has_embeddings,
-        embedding_model,
-    })
+#[tauri::command]
+pub async fn search_passages(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    scope: Vec<String>,
+    query: String,
+    limit: usize,
+    request_id: String,
+) -> Result<Vec<Evidence>, String> {
+    let request = state.register_request(&request_id)?;
+    let store = vector_store_for(&app)?.cancellable(request.token.clone());
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let permit = tokio::select! {
+        permit=READS.acquire()=>permit.map_err(|e|e.to_string())?,
+        _=request.token.cancelled()=>return Err("Cancelled".into()),
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let docs = store.resolve(&scope, false)?;
+        store
+            .passages(&docs, &query, limit, usize::MAX, false)
+            .map(|rows| rows.into_iter().map(|row| row.evidence).collect())
+    });
+    tokio::select! {result=task=>result.map_err(|e|e.to_string())?,_=request.token.cancelled()=>Err("Cancelled".into())}
+}
+#[tauri::command]
+pub async fn read_evidence_context(
+    app: tauri::AppHandle,
+    id: String,
+    snapshot: bool,
+) -> Result<crate::services::workspace::ReadingWindow, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.reading_window(&id, snapshot))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_evidence(app: tauri::AppHandle, id: String) -> Result<Evidence, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.evidence(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -447,18 +705,31 @@ pub async fn delete_document(
     state: tauri::State<'_, AppState>,
     file_path: String,
 ) -> Result<(), String> {
-    let canonical = canonical_source(&file_path);
+    let canonical = state
+        .picks
+        .lock()
+        .unwrap()
+        .get(&file_path)
+        .cloned()
+        .unwrap_or(file_path);
+    let _ = state.jobs.update(&canonical, "cancel");
+    state.invalidate_plans();
+    let publication = state.publication.clone();
+    let picks = state.picks.clone();
     state.doc_cache.invalidate(std::path::Path::new(&canonical));
     let store = vector_store_for(&app)?;
-    tokio::task::spawn_blocking(move || store.delete_document(&canonical))
-        .await
-        .map_err(|e| format!("Delete document task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let _publication = publication.lock().unwrap();
+        store.delete_document(&canonical)?;
+        picks.lock().unwrap().retain(|_, v| v != &canonical);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Delete document task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn list_indexed_documents(
-    app: tauri::AppHandle,
-) -> Result<Vec<IndexedDocument>, String> {
+pub async fn list_indexed_documents(app: tauri::AppHandle) -> Result<Vec<IndexedDocument>, String> {
     let store = vector_store_for(&app)?;
     tokio::task::spawn_blocking(move || store.list_documents())
         .await
@@ -624,10 +895,7 @@ pub async fn connect_embedding_model(
     file_path: String,
 ) -> Result<LocalRuntimeStatus, String> {
     let path = PathBuf::from(&file_path);
-    state
-        .local_runtime
-        .start_embedding_model(&app, &path)
-        .await
+    state.local_runtime.start_embedding_model(&app, &path).await
 }
 
 #[tauri::command]
@@ -663,6 +931,7 @@ pub async fn restart_ai_engine(
     res
 }
 
+#[cfg(test)]
 fn sha256_from_header(value: &str) -> Option<String> {
     let trimmed = value.trim().trim_start_matches("W/").trim_matches('"');
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -672,14 +941,84 @@ fn sha256_from_header(value: &str) -> Option<String> {
     }
 }
 
-fn expected_sha256_from_response(response: &reqwest::Response) -> Option<String> {
-    ["x-linked-etag", "etag"].iter().find_map(|name| {
-        response
-            .headers()
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(sha256_from_header)
-    })
+const CATALOG: &[(&str, &str)] = &[
+    (
+        "Qwen3.5-0.8B-Q6_K.gguf",
+        "8408c5c222111cec253682b49eece2a02ed641ded68490001ec4ee160e71098e",
+    ),
+    (
+        "LFM2.5-1.2B-Instruct-Q5_K_M.gguf",
+        "fa03f3ac4da941a53a0cd4450aacf6a80804c6a1ff885d2fdcbe9406c03215c4",
+    ),
+    (
+        "Qwen3.5-2B-Q4_K_M.gguf",
+        "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+    ),
+    (
+        "LFM2.5-2.6B-Q4_K_M.gguf",
+        "02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed",
+    ),
+    (
+        "Qwen3.5-4B-Q4_K_M.gguf",
+        "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    ),
+    (
+        "gemma-4-E2B_q4_0-it.gguf",
+        "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+    ),
+    (
+        "gemma-4-E4B_q4_0-it.gguf",
+        "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+    ),
+    (
+        "LFM2.5-1.2B-Thinking-Q5_K_M.gguf",
+        "babe5939c947665fd57d02357661329990e9b9f7b8b3015d1c40e8621602467d",
+    ),
+    (
+        "LFM2.5-1.2B-Nova-Function-Calling.Q5_K_M.gguf",
+        "027bf0a0b22267843e5b2142e890a3f8367244b9a9a0a0f3f0f8c096c06c14cd",
+    ),
+    (
+        "LFM2.5-1.2B-JP-202606-Q5_K_M.gguf",
+        "8f7b42aafe57c51e1f6453b6488a801e9fe255558f4a91ac3f823c105b00decf",
+    ),
+    (
+        "Qwen3.5-2B-Artemis-Q5_K_M.gguf",
+        "00643c030243fd097ea7e3b3877f06c740562b4ed066964b2cd6d13c23c9820d",
+    ),
+    (
+        "Qwen3.5-2B.Q4_K_M.gguf",
+        "35cb3a5a72ef06911a391dfb9924ab7b009c2e69718f2a92974b0c61e468974d",
+    ),
+    (
+        "Qwen3.5-4B-3D-Coder-Q4_K_M.gguf",
+        "32c37c83d3ca055d30aefa679f1a1670d3e2eb889ee7cc805792d53f219cfae8",
+    ),
+    (
+        "Qwen3.5-4B.Q4_K_M.gguf",
+        "e1a4a9886699fecb153747ae97aeb413a7e6bd69da80037aa66cef9a3c656d85",
+    ),
+    (
+        "security-gemma-4-e2b-it.Q4_K_M.gguf",
+        "9046894db49c38390088d151dd73397ce1a948480862b3fb8fcbb1b9e977ee5e",
+    ),
+];
+
+fn owned_file(root: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    if !root.symlink_metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Err("Managed directory must not be a link".into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || path.canonicalize().map_err(|e| e.to_string())?.parent() != Some(&root)
+        || path
+            .file_name()
+            .is_none_or(|s| s.to_string_lossy().contains(':'))
+    {
+        return Err("External models are read-only".into());
+    }
+    Ok(())
 }
 
 fn content_range_start(value: &str) -> Option<u64> {
@@ -697,8 +1036,8 @@ async fn compute_file_sha256(path: PathBuf) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         use sha2::{Digest, Sha256};
         use std::io::Read;
-        let mut file = std::fs::File::open(&path)
-            .map_err(|e| format!("Cannot read downloaded file: {e}"))?;
+        let mut file =
+            std::fs::File::open(&path).map_err(|e| format!("Cannot read downloaded file: {e}"))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
@@ -739,10 +1078,21 @@ pub async fn download_model(
         return Err("Use a plain .gguf filename without directory components.".into());
     }
     let parsed_url = reqwest::Url::parse(&url).map_err(|_| "Invalid download URL")?;
-    if !matches!(parsed_url.scheme(), "http" | "https") {
-        return Err("Download URL must use HTTP or HTTPS.".into());
+    state.online()?;
+    if parsed_url.scheme() != "https" {
+        return Err("HTTPS required".into());
     }
-
+    let expected_hash = CATALOG
+        .iter()
+        .find(|(name, _)| *name == filename)
+        .map(|(_, hash)| hash.to_string())
+        .ok_or("No reviewed checksum. Import a verified local file instead.")?;
+    if expected_sha256
+        .as_deref()
+        .is_some_and(|h| !h.eq_ignore_ascii_case(&expected_hash))
+    {
+        return Err("Catalog checksum mismatch".into());
+    }
     let dl_handle = state.register_download(&filename)?;
     let cancel_token = dl_handle.token.clone();
 
@@ -754,8 +1104,19 @@ pub async fn download_model(
     tokio::fs::create_dir_all(&models_dir)
         .await
         .map_err(|e| e.to_string())?;
+    if !models_dir
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err("Invalid managed directory".into());
+    }
     let dest = models_dir.join(&filename);
-    if dest.exists() {
+    if dest.symlink_metadata().is_ok() {
+        owned_file(&models_dir, &dest)?;
+        if compute_file_sha256(dest.clone()).await? != expected_hash {
+            return Err("Existing model checksum mismatch".into());
+        }
         if let Ok(mut f) = tokio::fs::File::open(&dest).await {
             use tokio::io::AsyncReadExt;
             let mut header = [0u8; 4];
@@ -763,7 +1124,10 @@ pub async fn download_model(
                 if let Ok(mut mp) = state.model_path.write() {
                     *mp = models_dir.clone();
                 }
-                let size = tokio::fs::metadata(&dest).await.map(|m| m.len()).unwrap_or(0);
+                let size = tokio::fs::metadata(&dest)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let _ = app.emit(
                     "download-progress",
                     DownloadProgressPayload {
@@ -781,10 +1145,13 @@ pub async fn download_model(
                 return Ok(dest.to_string_lossy().into_owned());
             }
         }
-        let _ = tokio::fs::remove_file(&dest).await;
+        return Err("Unable to verify existing file".into());
     }
 
     let partial = models_dir.join(format!("{filename}.part"));
+    if partial.symlink_metadata().is_ok() {
+        owned_file(&models_dir, &partial)?;
+    }
     let mut existing_bytes = tokio::fs::metadata(&partial)
         .await
         .map(|m| m.len())
@@ -793,22 +1160,19 @@ pub async fn download_model(
     let result = async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let mut req = state.http.stream_client.get(parsed_url);
+        let mut req = reqwest::Client::builder().https_only(true).build().map_err(|e|e.to_string())?.get(parsed_url);
         if existing_bytes > 0 {
             req = req.header("Range", format!("bytes={existing_bytes}-"));
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| format!("Download request failed: {}", e.without_url()))?;
+        state.online()?;
+        let response=tokio::select!{
+            biased;
+            _=cancel_token.cancelled()=>return Err("Cancelled".into()),
+            response=req.send()=>response.map_err(|e|format!("Download request failed: {}",e.without_url()))?
+        };
 
         let status = response.status().as_u16();
-        let expected_hash = expected_sha256
-            .as_deref()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .or_else(|| expected_sha256_from_response(&response));
-
+        let expected_hash = Some(expected_hash);
         let already_complete = status == 416 && existing_bytes > 0;
         if !already_complete && !response.status().is_success() {
             return Err(format!("Download returned HTTP {}", response.status()));
@@ -992,6 +1356,7 @@ pub async fn download_model(
             }
         }
 
+        if cancel_token.is_cancelled(){return Err("Cancelled".into())}
         tokio::fs::rename(&partial, &dest)
             .await
             .map_err(|e| e.to_string())?;
@@ -1114,23 +1479,14 @@ pub fn delete_partial_download(
     }
     let _ = state.cancel_download(&filename);
 
-    let mut dirs_to_scan = Vec::new();
-    if let Ok(app_models) = app.path().app_data_dir().map(|p| p.join("models")) {
-        dirs_to_scan.push(app_models);
-    }
-    if let Ok(state_dir) = state.model_path.read() {
-        if !dirs_to_scan.contains(&*state_dir) {
-            dirs_to_scan.push(state_dir.clone());
-        }
-    }
-
-    let part_name = format!("{filename}.part");
-    for dir in dirs_to_scan {
-        let candidate = dir.join(&part_name);
-        if candidate.is_file() {
-            let _ = std::fs::remove_file(&candidate);
-        }
-    }
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("models");
+    let candidate = root.join(format!("{filename}.part"));
+    owned_file(&root, &candidate)?;
+    std::fs::remove_file(candidate).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1214,10 +1570,15 @@ pub fn delete_model(
     let is_loaded_in_memory = state.local_runtime.is_busy()
         || state.local_runtime.loaded_model_name().as_deref() == Some(filename.as_str());
     if is_loaded_in_memory {
-        return Err(
-            "Cannot delete the currently loaded model. Click Unload first.".to_string(),
-        );
+        return Err("Cannot delete the currently loaded model. Click Unload first.".to_string());
     }
+    owned_file(
+        &app.path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("models"),
+        &path,
+    )?;
     std::fs::remove_file(&path).map_err(|e| format!("Failed to delete: {e}"))?;
     if let Ok(mut cf) = state.connected_model_file.write() {
         if cf.as_deref() == Some(filename.as_str()) {
@@ -1309,6 +1670,26 @@ pub fn get_connected_model(state: tauri::State<'_, AppState>) -> Result<Option<S
 }
 
 #[tauri::command]
+pub fn legacy_embedding_mode(
+    app: tauri::AppHandle,
+) -> Result<Option<crate::services::embedding::EmbeddingBackendKind>, String> {
+    use crate::services::embedding::EmbeddingBackendKind;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    for name in ["rag-config.pre-lexical.json", "rag-config.json"] {
+        match std::fs::read(dir.join(name)) {
+            Ok(raw) => {
+                let cfg: RagConfig = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                let kind = cfg.embedding.backend;
+                return Ok((kind != EmbeddingBackendKind::None).then_some(kind));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 pub fn get_rag_config(state: tauri::State<'_, AppState>) -> Result<RagConfig, String> {
     Ok(state
         .rag_config
@@ -1324,6 +1705,7 @@ pub fn save_rag_config(
     config: RagConfig,
 ) -> Result<(), String> {
     config.validate()?;
+    let config = config.lexical();
     let path = app
         .path()
         .app_config_dir()
@@ -1331,6 +1713,10 @@ pub fn save_rag_config(
         .join("rag-config.json");
     std::fs::create_dir_all(path.parent().ok_or("Invalid config directory")?)
         .map_err(|e| e.to_string())?;
+    let legacy = path.with_file_name("rag-config.pre-lexical.json");
+    if path.exists() && !legacy.exists() {
+        std::fs::copy(&path, legacy).map_err(|e| e.to_string())?;
+    }
     std::fs::write(
         path,
         serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
@@ -1340,6 +1726,7 @@ pub fn save_rag_config(
         .rag_config
         .write()
         .map_err(|e| format!("Lock error: {e}"))? = config;
+    state.invalidate_plans();
     Ok(())
 }
 
@@ -1347,6 +1734,19 @@ pub fn save_rag_config(
 mod tests {
     use super::*;
 
+    #[test]
+    fn owned_files_never_authorize_siblings() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let managed = root.join("models");
+        std::fs::create_dir_all(&managed).unwrap();
+        for name in ["model.gguf", "model.gguf.part"] {
+            std::fs::write(managed.join(name), "GGUF").unwrap();
+            std::fs::write(root.join(name), "GGUF").unwrap();
+            assert!(owned_file(&managed, &managed.join(name)).is_ok());
+            assert!(owned_file(&managed, &root.join(name)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn concurrent_request_registration_and_cancellation_work() {
         let state = AppState::new(PathBuf::new());
@@ -1380,7 +1780,10 @@ mod tests {
     #[test]
     fn download_helpers_parse_sha256_and_content_range() {
         let hash = "a".repeat(64);
-        assert_eq!(sha256_from_header(&format!("\"{hash}\"")), Some(hash.clone()));
+        assert_eq!(
+            sha256_from_header(&format!("\"{hash}\"")),
+            Some(hash.clone())
+        );
         assert_eq!(sha256_from_header(&format!("W/\"{hash}\"")), Some(hash));
         assert_eq!(sha256_from_header("\"abc123\""), None);
 
@@ -1401,4 +1804,236 @@ mod tests {
         drop(handle);
         assert!(state.register_download("model.gguf").is_ok());
     }
+}
+
+#[tauri::command]
+pub fn get_network_mode(state: tauri::State<'_, AppState>) -> String {
+    if state.online().is_ok() {
+        "localContent"
+    } else {
+        "strictOffline"
+    }
+    .into()
+}
+#[tauri::command]
+pub fn set_network_mode(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    mode: String,
+) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("strict-offline");
+    let strict = match mode.as_str() {
+        "strictOffline" => {
+            std::fs::write(path, b"offline").map_err(|e| e.to_string())?;
+            true
+        }
+        "localContent" => {
+            if path.try_exists().map_err(|e| e.to_string())? {
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+            false
+        }
+        _ => return Err("Unknown network mode".into()),
+    };
+    state
+        .offline
+        .store(strict, std::sync::atomic::Ordering::SeqCst);
+    if strict {
+        state.invalidate_plans();
+        state.cancel_request("")?;
+        for token in state.active_downloads.lock().unwrap().values() {
+            token.cancel();
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+pub fn open_external(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    state.online()?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid URL")?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("HTTPS required".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn compare_documents(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request_id: Option<String>,
+    left_id: String,
+    right_id: String,
+    question: String,
+) -> Result<crate::services::compare_documents::DocumentComparison, String> {
+    let id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let request = state.register_request(&id)?;
+    let db = vector_store_for(&app)?.cancellable(request.token.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::services::compare_documents::compare(&db, left_id, right_id, question)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn workspace_health(
+    app: tauri::AppHandle,
+    rebuild: bool,
+) -> Result<crate::services::chat_workspace::WorkspaceHealth, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.health(rebuild))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn history_page(
+    app: tauri::AppHandle,
+    chat_id: String,
+    branch_id: String,
+    before: Option<usize>,
+) -> Result<Vec<crate::services::chat_workspace::SearchRow>, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.history_page(&chat_id, &branch_id, before))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn checkpoint_chats(
+    app: tauri::AppHandle,
+    patch: crate::services::chat_workspace::Checkpoint,
+) -> Result<(), String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.checkpoint(patch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn recover_chats(app: tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.snapshot())
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn search_history(
+    app: tauri::AppHandle,
+    query: String,
+    offset: usize,
+) -> Result<Vec<crate::services::chat_workspace::SearchRow>, String> {
+    let store = vector_store_for(&app)?;
+    tokio::task::spawn_blocking(move || store.search_history(&query, offset))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[test]
+fn remote_dispatch_requires_the_reviewed_bytes_once() {
+    use crate::services::context_engine::ContextMode;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let state = AppState::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    let mut provider = AiProviderConfig {
+        id: "fake".into(),
+        name: "fake".into(),
+        provider: AiProviderKind::OpenAi,
+        enabled: true,
+        base_url: Some("https://first.example/v1".into()),
+        model: Some("fake".into()),
+        organization: None,
+        project: None,
+        timeout_secs: 10,
+        temperature: 0.2,
+        api_key_set: true,
+        options: serde_json::json!({}),
+    };
+    let req = ChatSendRequest {
+        request_id: "test".into(),
+        provider_id: Some("fake".into()),
+        attached_paths: vec!["fixture".into()],
+        model_override: None,
+        history: vec![ChatMessage {
+            sender: "user".into(),
+            text: "history-marker".into(),
+        }],
+        prompt: "question-marker".into(),
+    };
+    let mut context = PreparedContext {
+        telemetry: ContextTelemetry {
+            request_id: "test".into(),
+            scope: vec![],
+            invalid_aliases: vec![],
+            routing_reason: String::new(),
+            mode: ContextMode::Full,
+            estimated_tokens: 10,
+            total_chars: 22,
+            document_count: 1,
+            citations: vec![],
+        },
+        system_prompt: "chunk-marker".into(),
+    };
+    let (expected, fingerprint) = render(&provider, &req, &context).unwrap();
+    let pending = || Pending {
+        req: req.clone(),
+        fingerprint: fingerprint.clone(),
+        generation: 0,
+        until: Instant::now() + Duration::from_secs(60),
+    };
+    let mut attempts = Vec::new();
+    let mut fake = |p: &AiProviderConfig,
+                    c: &PreparedContext,
+                    approval: Option<(Pending, bool)>|
+     -> Result<(), String> {
+        let payload = approved_payload(&state, p, &req, c, approval)?;
+        attempts.push((payload.url, payload.body, "sentinel-key"));
+        Ok(())
+    };
+    assert!(fake(&provider, &context, None).is_err());
+    assert!(fake(&provider, &context, Some((pending(), false))).is_err());
+    let expired = Pending {
+        until: Instant::now(),
+        ..pending()
+    };
+    assert!(fake(&provider, &context, Some((expired, true))).is_err());
+    state.offline.store(true, Ordering::SeqCst);
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    state.offline.store(false, Ordering::SeqCst);
+    context.system_prompt.push('!');
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    context.system_prompt.pop();
+    provider.base_url = Some("https://second.example/v1".into());
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    provider.base_url = Some("https://first.example/v1".into());
+    state.plans.lock().unwrap().insert("once".into(), pending());
+    fake(
+        &provider,
+        &context,
+        Some((take_plan(&state, "once").unwrap(), true)),
+    )
+    .unwrap();
+    assert!(take_plan(&state, "once").is_err());
+    state.invalidate_plans();
+    assert!(fake(&provider, &context, Some((pending(), true))).is_err());
+    assert_eq!(
+        attempts,
+        vec![(expected.url, expected.body, "sentinel-key")]
+    );
+    let body = String::from_utf8_lossy(&attempts[0].1);
+    assert!(
+        body.contains("chunk-marker")
+            && body.contains("question-marker")
+            && body.contains("history-marker")
+    );
+    assert!(!body.contains("sentinel-key"));
 }

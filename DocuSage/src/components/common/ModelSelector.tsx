@@ -60,7 +60,7 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
   const activeDisplayName = isLocal
     ? connectedModel
       ? getModelDisplayName('local', connectedModel)
-      : 'Offline models (Not Loaded)'
+      : 'Choose a model'
     : getModelDisplayName(active.provider, active.model, modelsByProvider[active.id]) || active.name;
 
   const isReady = isLocal
@@ -114,14 +114,15 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
         aria-label="Select AI model"
         aria-expanded={open}
         aria-haspopup="listbox"
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${compact ? 'max-w-[150px]' : 'max-w-[260px]'} ${theme.surfaceBg} ${theme.border} ${theme.text} ${theme.hoverBg}`}
+        className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-md text-[13px] font-medium transition-colors ${compact ? 'max-w-[170px]' : 'max-w-[300px]'} ${theme.text} ${theme.hoverBg}`}
       >
         {isLocal && isLocalBusy ? (
           <LoadingDots className={`shrink-0 ${theme.accentText}`} label="Loading model" />
         ) : (
           <span
+            title={isReady ? 'Ready' : 'Needs setup'}
             className={`w-2 h-2 rounded-full shrink-0 ${
-              isReady ? 'bg-emerald-400' : 'bg-amber-400'
+              isReady ? 'bg-emerald-500' : 'bg-amber-500'
             }`}
           />
         )}
@@ -159,19 +160,17 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
             role="listbox"
             aria-label="AI Models"
             onMouseDown={(e) => e.stopPropagation()}
-            className={`absolute left-0 mt-1.5 w-80 rounded-xl border shadow-2xl z-40 p-1.5 ${theme.surfaceElevated} ${theme.border} ${theme.text}`}
+            className={`absolute left-0 mt-1.5 w-[min(320px,calc(100vw-24px))] rounded-lg border shadow-xl z-40 p-1.5 ${theme.surfaceElevated} ${theme.border} ${theme.text}`}
           >
             <div className="max-h-[70vh] overflow-y-auto space-y-2 p-0.5">
               {/* Offline models Group */}
               <div>
                 <div className="flex items-center justify-between px-2 py-1">
-                  <span className={`text-[10.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5 ${theme.textMuted}`}>
+                  <span className={`text-xs font-medium flex items-center gap-1.5 ${theme.textMuted}`}>
                     <HardDrive className="w-3 h-3" />
                     Offline models
                   </span>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${theme.badgeBg}`}>
-                    Private
-                  </span>
+                  <span className={`text-[11px] ${theme.textMuted}`}>Runs on this computer</span>
                 </div>
 
                 {chatDownloadedModels.length === 0 ? (
@@ -184,9 +183,9 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-colors ${theme.hoverBg}`}
                   >
                     <div className="min-w-0">
-                      <div className="font-medium">Download an Offline Model</div>
+                      <div className="font-medium">Download an offline model</div>
                       <div className={`text-[11px] ${theme.textMuted}`}>
-                        1-click setup — no manual path required
+                        Free, private, works without internet
                       </div>
                     </div>
                     <Cpu className={`w-3.5 h-3.5 shrink-0 ${theme.accentText}`} />
@@ -214,9 +213,9 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
                             <div className="font-medium truncate">{label}</div>
                             <div className={`text-[10.5px] truncate ${theme.textMuted}`}>
                               {isLocalBusy
-                                ? 'Engine busy…'
+                                ? 'Loading'
                                 : selected && runtimeStatus.running
-                                ? 'Running locally'
+                                ? 'Loaded'
                                 : m.filename}
                             </div>
                           </div>
@@ -238,12 +237,12 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
                 const models = getMergedProviderModels(
                   meta.kind,
                   configured ? modelsByProvider[configured.id] : undefined,
-                ).slice(0, 8);
+                ).slice(0, hasKey ? 8 : 0);
 
                 return (
                   <div key={meta.kind} className={`pt-1.5 border-t ${theme.border}`}>
-                    <div className="flex items-center justify-between px-2 py-1 gap-2">
-                      <span className={`text-[10.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5 ${theme.textMuted}`}>
+                    {hasKey && <div className="flex items-center justify-between px-2 py-1 gap-2">
+                      <span className={`text-xs font-medium flex items-center gap-1.5 ${theme.textMuted}`}>
                         <Cloud className="w-3 h-3" />
                         {meta.name}
                       </span>
@@ -260,24 +259,28 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
                           {verStatus === 'verified'
                             ? 'Verified'
                             : verStatus === 'invalidApiKey'
-                            ? 'Invalid Key'
-                            : 'Configured'}
+                            ? 'Key rejected'
+                            : 'Key saved'}
                         </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOpen(false);
-                            openSettings('providers', meta.kind);
-                          }}
-                          className={`inline-flex items-center gap-1 text-[10px] font-medium hover:underline ${theme.accentText}`}
-                        >
-                          <KeyRound className="w-2.5 h-2.5" />
-                          <span>Add Key</span>
-                        </button>
-                      )}
-                    </div>
+                      ) : null}
+                    </div>}
 
+                    {!hasKey && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          openSettings('providers', meta.kind);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-xs ${theme.hoverBg}`}
+                      >
+                        <span>Connect {meta.name}</span>
+                        <span className={`inline-flex items-center gap-1 ${theme.textMuted}`}>
+                          <KeyRound className="w-3 h-3" />
+                          API key
+                        </span>
+                      </button>
+                    )}
                     <div className="space-y-0.5">
                       {models.map((m) => {
                         const selected =
@@ -325,8 +328,8 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
               {/* Other Custom / Local Server Providers (Ollama, LM Studio, OpenRouter, Custom) */}
               {otherProviders.length > 0 && (
                 <div className={`pt-1.5 border-t ${theme.border}`}>
-                  <div className={`px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider ${theme.textMuted}`}>
-                    Other Providers
+                  <div className={`px-2 py-1 text-xs font-medium ${theme.textMuted}`}>
+                    Other services
                   </div>
                   <div className="space-y-0.5">
                     {otherProviders.map((p) => {
@@ -381,7 +384,7 @@ export const ModelSelector: React.FC<{ compact?: boolean }> = ({ compact = false
                 className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-medium ${theme.hoverBg}`}
               >
                 <Settings2 className="w-3.5 h-3.5" />
-                <span>API Keys & Providers</span>
+                <span>Online services</span>
               </button>
             </div>
           </div>

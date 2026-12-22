@@ -97,6 +97,9 @@ export type ContextMode = 'none' | 'full' | 'hybridRag' | 'fts5Offline' | 'trunc
 export type MatchSource = 'hybrid' | 'vector' | 'keyword';
 
 export type ContextCitation = {
+  alias?: string;
+  evidence?: Evidence;
+  cited?: boolean;
   documentName: string;
   sourcePath: string;
   chunkIndex: number;
@@ -106,6 +109,9 @@ export type ContextCitation = {
 };
 
 export type ContextTelemetry = {
+  routingReason?: string;
+  invalidAliases?: string[];
+  scope?: {documentId:string; revisionId:string; partialPages:number[]; chunkCount:number; fullText:boolean}[];
   requestId: string;
   mode: ContextMode;
   estimatedTokens: number;
@@ -228,6 +234,8 @@ export type PartialDownload = {
 };
 
 export type IndexedDocument = {
+  revisionId?: string | null;
+  partialPages?: number[];
   id: string;
   path: string;
   name: string;
@@ -239,6 +247,9 @@ export type IndexedDocument = {
 };
 
 export type IngestResult = {
+  id?: string;
+  revisionId?: string;
+  partialPages?: number[];
   fileName: string;
   chunkCount: number;
   charCount: number;
@@ -253,10 +264,12 @@ export type ChatHistoryMessage = {
 };
 
 export type ChatMessageItem = {
+  comparison?: DocumentComparison;
   id: string;
   sender: 'user' | 'bot';
   text: string;
   createdAt: number;
+  interrupted?: boolean;
   isStreaming?: boolean;
   isError?: boolean;
   requestId?: string;
@@ -322,4 +335,63 @@ export type ToastItem = {
   message: string;
   dedupeKey?: string;
   action?: ToastAction;
+};
+
+export type NetworkMode = 'localContent' | 'strictOffline';
+export type ChatPlan = {
+  planId: string;
+  requestId: string;
+  destination: string;
+  model: string;
+  prompt: string;
+  history: ChatHistoryMessage[];
+  systemPrompt: string;
+  expiresAt: number;
+  telemetry: ContextTelemetry;
+};
+
+export type Evidence = {
+  id: string;
+  documentId: string;
+  revisionId: string;
+  blockId: string;
+  documentName: string;
+  page?: number | null;
+  lineRange?: [number, number] | null;
+  startByte: number;
+  endByte: number;
+  text: string;
+  method: 'keyword' | 'ocr';
+};
+export type SourceSet = {id: string; name: string; documentIds: string[]};
+export type ReadingWindow = {
+  focus:Evidence;
+  before:Evidence|null;
+  after:Evidence|null;
+  snapshot:boolean;
+  updatedAt:number;
+};
+
+export type DocumentComparison = {
+  rows?: {leftId:string|null; rightId:string|null}[];
+  leftDocumentId?:string;
+  rightDocumentId?:string;
+  leftPartialPages?:number[];
+  rightPartialPages?:number[];
+  question: string;
+  left: Evidence[];
+  right: Evidence[];
+  leftRevision?: string;
+  rightRevision?: string;
+  leftName?: string;
+  rightName?: string;
+};
+
+export type IndexAction = 'pause' | 'resume' | 'cancel';
+export type IndexProgress = {
+  filePath: string;
+  stage: 'queued' | 'extracting' | 'publishing' | 'paused' | 'cancelled' | 'failed' | 'ready' | 'partial';
+  page: number;
+  total: number;
+  error?: string;
 };

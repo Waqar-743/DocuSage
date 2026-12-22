@@ -4,7 +4,7 @@
 //! Rust process (no external `llama-server.exe` binary download or sidecar
 //! process management), eliminating Windows `0xc0000005` Vulkan DLL crashes.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -20,7 +20,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaStateSeqFlags, SeqState};
 use llama_cpp_sys_2::{LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_DISABLED};
-use log::{error, info, warn};
+use log::{info, warn};
 use tokio_util::sync::CancellationToken;
 
 use crate::services::local_log;
@@ -119,6 +119,8 @@ pub struct GenerationRequest {
 }
 
 pub struct GenerationOutput {
+    pub render_us: u64,
+    pub prefill_us: u64,
     pub reply: String,
     pub stopped: bool,
     pub generated_tokens: usize,
@@ -150,23 +152,14 @@ pub struct LoadedModel {
 
 unsafe extern "C" fn forward_log(
     level: llama_cpp_sys_2::ggml_log_level,
-    text: *const c_char,
+    _text: *const c_char,
     _user_data: *mut c_void,
 ) {
-    if text.is_null() {
-        return;
-    }
-    let message = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    let message = message.trim_end();
-    if message.is_empty() {
-        return;
-    }
+    // Native diagnostics may quote the rendered template or input tokens.
     if level == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR {
-        error!("llama.cpp: {message}");
-        local_log::log_line("llama.cpp:error", message);
+        local_log::log_line("llama.cpp:error", "Native engine error");
     } else if level == llama_cpp_sys_2::GGML_LOG_LEVEL_WARN {
-        warn!("llama.cpp: {message}");
-        local_log::log_line("llama.cpp:warn", message);
+        local_log::log_line("llama.cpp:warn", "Native engine warning");
     }
 }
 
@@ -502,7 +495,7 @@ impl LoadedModel {
             }
             if prompt.tokens.len() > budget {
                 return Err(format!(
-                    "Message is too long for this model's context ({} tokens > {} budget). Try shortening the prompt or attached context.",
+                    "BudgetExceeded: message is too long for this model's context ({} tokens > {} budget). Try shortening the prompt or attached context.",
                     prompt.tokens.len(),
                     budget
                 ));
@@ -676,11 +669,15 @@ impl LoadedModel {
         mut on_token: impl FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         let max_tokens = (request.max_tokens.max(16) as usize).min(self.context_length / 2);
+        let rendering = Instant::now();
         let prompt = self.fit_prompt(request, max_tokens)?;
+        let render_us = rendering.elapsed().as_micros() as u64;
 
         let started = Instant::now();
         if !self.ingest(&prompt, cancel)? {
             return Ok(GenerationOutput {
+                render_us,
+                prefill_us: started.elapsed().as_micros() as u64,
                 reply: String::new(),
                 stopped: true,
                 generated_tokens: 0,
@@ -688,6 +685,7 @@ impl LoadedModel {
             });
         }
 
+        let prefill_us = started.elapsed().as_micros() as u64;
         let mut sampler = self.sampler(request);
         let mut batch = LlamaBatch::new(1, 1);
         let mut assembler = Utf8Assembler::default();
@@ -770,6 +768,8 @@ impl LoadedModel {
         deliver(&mut chunks, &mut full_reply);
 
         Ok(GenerationOutput {
+            render_us,
+            prefill_us,
             reply: full_reply.trim().to_string(),
             stopped,
             generated_tokens: generated.len(),

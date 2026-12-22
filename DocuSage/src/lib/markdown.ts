@@ -10,8 +10,24 @@ export type MarkdownBlock =
   | { type: 'blockquote'; lines: string[] }
   | { type: 'ul'; items: string[] }
   | { type: 'ol'; items: string[] }
+  | { type: 'table'; header: string[]; rows: string[][] }
   | { type: 'hr' }
   | { type: 'paragraph'; text: string };
+
+const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+function isTableStart(lines: string[], i: number): boolean {
+  return i + 1 < lines.length && lines[i].includes('|') && lines[i + 1].includes('|') && TABLE_RULE.test(lines[i + 1]);
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/(?<!\\)\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.trim().replace(/\\\|/g, '|'));
+}
 
 export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -45,6 +61,20 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
       blocks.push({ type: 'hr' });
       i++;
+      continue;
+    }
+
+    // Table
+    if (isTableStart(lines, i)) {
+      const header = splitTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes('|')) {
+        const cells = splitTableRow(lines[i]);
+        rows.push(header.map((_, c) => cells[c] ?? ''));
+        i++;
+      }
+      blocks.push({ type: 'table', header, rows });
       continue;
     }
 
@@ -94,6 +124,7 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
+      !isTableStart(lines, i) &&
       !lines[i].startsWith('```') &&
       !lines[i].startsWith('>') &&
       !/^#{1,4}\s+/.test(lines[i]) &&

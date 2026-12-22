@@ -22,6 +22,8 @@ import {
 } from '../../lib/catalog';
 import { THEMES } from '../../lib/themes';
 import { useProviderStore } from '../../stores/useProviderStore';
+import { useDocumentStore } from '../../stores/useDocumentStore';
+import { Switch, useTheme } from '../common/ui';
 import { useUiStore } from '../../stores/useUiStore';
 import type { AiProviderConfig, AiProviderKind, ProviderVerificationStatus } from '../../types';
 
@@ -165,6 +167,28 @@ function StatusBadge({ status, isDark }: { status: ProviderVerificationStatus; i
   }
 }
 
+/** Turns every outside connection off, including services on this computer. */
+const OfflineOnlySwitch: React.FC = () => {
+  const theme = useTheme();
+  const mode = useDocumentStore((s) => s.networkMode);
+  const setNetworkMode = useDocumentStore((s) => s.setNetworkMode);
+  const pushToast = useUiStore((s) => s.pushToast);
+  return (
+    <div className={`rounded-lg border px-4 ${theme.border} ${theme.surfaceBg}`}>
+      <Switch
+        checked={mode === 'strictOffline'}
+        onChange={(on) =>
+          void setNetworkMode(on ? 'strictOffline' : 'localContent').catch((err) =>
+            pushToast('error', `Couldn’t change offline-only mode: ${String(err)}`),
+          )
+        }
+        label="Offline-only mode"
+        description="Only the built-in offline model works. Blocks online services, Ollama and LM Studio, model downloads, links and update checks."
+      />
+    </div>
+  );
+};
+
 export const ProvidersTab: React.FC = () => {
   const theme = useUiStore((s) => THEMES[s.theme]);
   const highlightedProviderKind = useUiStore((s) => s.highlightedProviderKind);
@@ -271,21 +295,14 @@ export const ProvidersTab: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold">AI Provider API Configuration</h3>
-          <p className={`mt-0.5 ${theme.textMuted}`}>
-            Configure and verify API keys independently for Anthropic, OpenAI, and Google Gemini. Keys are stored masked in your OS Keyring and never logged.
-          </p>
-        </div>
-      </div>
+      <OfflineOnlySwitch />
 
       <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] ${theme.surfaceBg} ${theme.border}`}>
         <ShieldCheck className={`w-4 h-4 shrink-0 ${secureStorageAvailable ? theme.accentText : 'text-amber-400'}`} />
         <span>
           {secureStorageAvailable
-            ? 'OS Keyring secure storage is active. Saved keys remain masked and are never written to JSON files or logs.'
-            : 'OS Keyring probe unavailable in this preview environment.'}
+            ? 'Keys are kept in the Windows credential store. They are never written to settings files or logs.'
+            : 'The Windows credential store could not be reached, so keys cannot be saved right now.'}
         </span>
       </div>
 
@@ -472,7 +489,7 @@ export const ProvidersTab: React.FC = () => {
       <div className={`pt-4 border-t space-y-3 ${theme.border}`}>
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h4 className="text-[13px] font-semibold">Local &amp; Custom Providers</h4>
+            <h4 className="text-[13px] font-semibold">Ollama, LM Studio and custom services</h4>
             <p className={`text-[11px] ${theme.textMuted}`}>
               Offline models, Ollama, LM Studio, OpenRouter, or any OpenAI-compatible endpoint.
             </p>
@@ -513,7 +530,7 @@ export const ProvidersTab: React.FC = () => {
                     </div>
                     <div className={`text-[11px] mt-0.5 truncate ${theme.textMuted}`}>
                       {p.provider === 'local'
-                        ? 'Built-in isolated llama.cpp engine (100% offline GGUF)'
+                        ? 'Runs on this computer, fully offline'
                         : `${p.model ?? 'No model'} · ${p.baseUrl ?? ''}`}
                     </div>
                   </div>

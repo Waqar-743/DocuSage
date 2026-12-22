@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::services::ai_client::{ChatMessage, ChatTokenPayload};
+use crate::services::ai_client::{ChatEvents, ChatMessage};
 use crate::services::device;
 use crate::services::local_engine::GenerationRequest;
 use crate::services::local_log;
@@ -78,6 +78,7 @@ struct LoadedSlot {
 
 #[derive(Debug, Clone, Default)]
 struct RuntimeMetadata {
+    last_used: Option<std::time::Instant>,
     loaded_model: Option<String>,
     loaded_model_path: Option<PathBuf>,
     context_length: Option<usize>,
@@ -108,6 +109,7 @@ struct BusyFlagGuard {
 impl Drop for BusyFlagGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.meta.write() {
+            guard.last_used = Some(std::time::Instant::now());
             if self.loading {
                 guard.is_loading = false;
             }
@@ -191,6 +193,9 @@ impl LocalRuntimeManager {
         }
     }
 
+    pub fn context_length(&self) -> Option<usize> {
+        self.meta.read().ok()?.context_length
+    }
     pub fn is_busy(&self) -> bool {
         self.meta
             .read()
@@ -199,10 +204,7 @@ impl LocalRuntimeManager {
     }
 
     pub fn loaded_model_name(&self) -> Option<String> {
-        self.meta
-            .read()
-            .ok()
-            .and_then(|m| m.loaded_model.clone())
+        self.meta.read().ok().and_then(|m| m.loaded_model.clone())
     }
 
     pub async fn status(&self, app: &AppHandle) -> LocalRuntimeStatus {
@@ -332,8 +334,12 @@ impl LocalRuntimeManager {
         persisted.loading_in_progress = Some(model_name.clone());
         write_persisted_local_state(app, &persisted);
 
-        let load_res =
-            local_worker::spawn_and_load_with_fallback(gguf_path, ctx_size, log_path).await;
+        let load_res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            local_worker::spawn_and_load_with_fallback(gguf_path, ctx_size, log_path),
+        )
+        .await
+        .unwrap_or_else(|_| Err("Local model load timed out".into()));
 
         persisted.loading_in_progress = None;
 
@@ -379,10 +385,7 @@ impl LocalRuntimeManager {
         _app: &AppHandle,
         _gguf_path: &Path,
     ) -> Result<LocalRuntimeStatus, String> {
-        Err(
-            "Offline document search already uses built-in SQLite FTS5. For dense vector embeddings, configure Ollama or a cloud provider in Settings -> RAG & Context."
-                .to_string(),
-        )
+        Err("Keyword search is ready. Semantic packs are disabled pending evaluation.".to_string())
     }
 
     async fn unload_chat_locked(&self) {
@@ -405,6 +408,24 @@ impl LocalRuntimeManager {
         self.unload_chat_locked().await;
     }
 
+    pub async fn evict_idle(&self, keep_warm: bool) {
+        let Ok(_guard) = self.op_lock.try_lock() else {
+            return;
+        };
+        let idle = self
+            .meta
+            .read()
+            .ok()
+            .and_then(|m| m.last_used)
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        if self.loaded_model_name().is_some()
+            && should_unload(idle, keep_warm, device::available_memory_bytes())
+        {
+            self.unload_chat_locked().await;
+        }
+    }
+
     pub async fn stop_all(&self) {
         self.stop_chat().await;
     }
@@ -413,16 +434,18 @@ impl LocalRuntimeManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat(
         &self,
-        app: &AppHandle,
+        events: &mut ChatEvents<'_>,
         system_prompt: &str,
         history: &[ChatMessage],
         prompt: &str,
-        request_id: &str,
         temperature: f32,
         grounded: bool,
         cancel_token: CancellationToken,
     ) -> Result<(String, bool), String> {
-        let _op = self.op_lock.lock().await;
+        let _op = tokio::select! {
+            _=cancel_token.cancelled()=>return Ok((String::new(),true)),
+            guard=self.op_lock.lock()=>guard
+        };
 
         let pairs = history_to_pairs(history);
         let temp = if grounded {
@@ -434,7 +457,7 @@ impl LocalRuntimeManager {
             system_prompt: system_prompt.to_string(),
             history: pairs,
             user_message: prompt.to_string(),
-            max_tokens: 1536,
+            max_tokens: (self.context_length().unwrap_or(2048) / 4).min(512) as u32,
             temperature: temp,
             top_p: 0.95,
             enable_thinking: false,
@@ -458,32 +481,10 @@ impl LocalRuntimeManager {
             generating: true,
         };
 
-        let app_clone = app.clone();
-        let req_id_owned = request_id.to_string();
-
         let gen_res = slot
             .worker
-            .generate_streaming(&req, &cancel_token, |tok| {
-                let _ = app_clone.emit(
-                    "chat-token",
-                    ChatTokenPayload {
-                        request_id: req_id_owned.clone(),
-                        token: tok.to_string(),
-                        done: false,
-                    },
-                );
-            })
+            .generate_streaming(&req, &cancel_token, |tok| events.token(tok))
             .await;
-
-        let _ = app.emit(
-            "chat-token",
-            ChatTokenPayload {
-                request_id: request_id.to_string(),
-                token: String::new(),
-                done: true,
-            },
-        );
-
         match gen_res {
             Ok(output) => {
                 if slot.worker.is_alive() {
@@ -595,6 +596,10 @@ impl LocalRuntimeManager {
 
 /// Pair flat `(user, bot)` chat history messages into `(user, assistant)` turns
 /// expected by chat templates.
+fn should_unload(idle: u64, keep_warm: bool, free: Option<u64>) -> bool {
+    (!keep_warm && idle >= 300) || (idle >= 30 && free.is_some_and(|n| n < 512 * 1024 * 1024))
+}
+
 fn history_to_pairs(history: &[ChatMessage]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     let mut pending_user: Option<String> = None;
@@ -605,12 +610,11 @@ fn history_to_pairs(history: &[ChatMessage]) -> Vec<(String, String)> {
             continue;
         }
         if msg.sender == "user" {
-            if let Some(prev) = pending_user.take() {
-                pairs.push((prev, String::new()));
-            }
             pending_user = Some(text.to_string());
         } else if let Some(user_msg) = pending_user.take() {
-            pairs.push((user_msg, text.to_string()));
+            if msg.sender == "bot" {
+                pairs.push((user_msg, text.to_string()));
+            }
         }
     }
     pairs
@@ -619,6 +623,14 @@ fn history_to_pairs(history: &[ChatMessage]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_and_pressure_respect_recent_work() {
+        assert!(!should_unload(29, false, Some(1)));
+        assert!(should_unload(30, true, Some(1)));
+        assert!(!should_unload(3600, true, None));
+        assert!(should_unload(300, false, None));
+    }
 
     #[test]
     fn pairs_flat_chat_history_into_user_assistant_turns() {

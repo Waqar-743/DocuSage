@@ -5,7 +5,7 @@
 <h1 align="center">DocuSage Application</h1>
 
 <p align="center">
-  <strong>React 19 + TypeScript + Tauri v2 desktop AI for private document chat, offline models, and latest cloud AI.</strong>
+  <strong>React 19, TypeScript and Tauri v2 desktop assistant with local search and optional external chat.</strong>
 </p>
 
 <p align="center">
@@ -26,7 +26,13 @@
   <img src="public/media/desktop-models.webp" alt="DocuSage Offline models catalog" width="100%" />
 </p>
 
-DocuSage runs locally on your desktop with a crash-isolated `llama.cpp` offline engine, 36-format local SQLite FTS5 + Vector RAG, latest cloud providers (Gemini 4, OpenAI GPT-6.2, Anthropic Claude 5.5), 8 high-contrast themes, and instant whole-app transparency (`Shift + -` / `Shift + +`).
+Import and keyword search run locally. Built-in GGUF inference uses a separate worker. External chat requires review and may include whole documents and prior conversations. Backups are plaintext. See the root privacy section for network controls.
+
+## v3 development status
+
+The [progress report](docs/planning/PROGRESS.md) tracks release checks and the [desktop contract](docs/planning/FRONTEND_CONTRACT.md) describes available commands. The desktop interface is being integrated separately. Keep the original workspace when testing upgrades. Export newer conversations before going back to an earlier version. A prior version cannot see later edits or deletions in the new index.
+
+For a PDF with missing text, check the flagged pages against the original. Run OCR with a trusted local tool and import a searchable copy. An empty search result cannot establish that a clause is absent.
 
 ## Quick Commands
 

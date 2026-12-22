@@ -47,8 +47,10 @@ impl DocumentCache {
 
     pub fn insert(&self, path: PathBuf, modified: Option<SystemTime>, len: u64, text: Arc<String>) {
         if let Ok(mut guard) = self.entries.write() {
-            // Keep memory bounded if user attaches hundreds of huge files.
-            if guard.len() > 256 {
+            const LIMIT: usize = 64 * 1024 * 1024;
+            guard.remove(&path);
+            if text.len() > LIMIT { return; }
+            if guard.len() >= 256 || guard.values().map(|v| v.text.len()).sum::<usize>() + text.len() > LIMIT {
                 guard.clear();
             }
             guard.insert(

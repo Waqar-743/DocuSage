@@ -2,6 +2,11 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import * as api from './lib/api';
 import { THEMES } from './lib/themes';
+import { indexAndAttach } from './hooks/useAttachFiles';
+import { ReviewDialog } from './components/chat/ReviewDialog';
+import { FilesDialog } from './components/files/FilesDialog';
+import { PassageReader } from './components/files/PassageReader';
+import { RemoveFileDialog } from './components/files/RemoveFileDialog';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ToastStack } from './components/common/ToastStack';
 import { UpdateNotifier } from './components/common/UpdateNotifier';
@@ -12,6 +17,7 @@ import { useChatStore } from './stores/useChatStore';
 import { useDocumentStore } from './stores/useDocumentStore';
 import { useProviderStore } from './stores/useProviderStore';
 import { useUiStore } from './stores/useUiStore';
+import { useUpdateStore } from './stores/useUpdateStore';
 import type {
   AssistantWindowMode,
   ContextTelemetry,
@@ -48,12 +54,10 @@ export default function App() {
   const restartLocalEngine = useProviderStore((s) => s.restartLocalEngine);
 
   const hydrateDocuments = useDocumentStore((s) => s.hydrateDocuments);
-  const ingestFile = useDocumentStore((s) => s.ingestFile);
 
   const handleStreamToken = useChatStore((s) => s.handleStreamToken);
   const handleStreamContext = useChatStore((s) => s.handleStreamContext);
   const createChat = useChatStore((s) => s.createChat);
-  const attachDocToChat = useChatStore((s) => s.attachDocToChat);
   const appendQuoteToActiveDraft = useChatStore((s) => s.appendQuoteToActiveDraft);
 
   const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
@@ -74,7 +78,8 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = themeKey;
     document.documentElement.style.colorScheme = theme.isDark ? 'dark' : 'light';
-  }, [themeKey, theme.isDark]);
+    document.documentElement.style.setProperty('--ds-accent', theme.swatch[2]);
+  }, [themeKey, theme.isDark, theme.swatch]);
 
   // Initial backend hydration
   useEffect(() => {
@@ -89,8 +94,8 @@ export default function App() {
 
     const bind = async () => {
       const pairs: Promise<UnlistenFn>[] = [
-        listen<{ requestId: string; token: string; done: boolean }>('chat-token', (e) => {
-          handleStreamToken(e.payload.requestId, e.payload.token, e.payload.done);
+        listen<{ requestId: string; token: string; done: boolean; sequence?: number }>('chat-token', (e) => {
+          handleStreamToken(e.payload.requestId, e.payload.token, e.payload.done, e.payload.sequence);
         }),
         listen<ContextTelemetry>('chat-context', (e) => {
           handleStreamContext(e.payload);
@@ -107,6 +112,10 @@ export default function App() {
         listen('assistant-open-settings', () => {
           openSettings();
         }),
+        listen('assistant-check-updates', () => {
+          openSettings('about');
+          void useUpdateStore.getState().checkForUpdates();
+        }),
         listen('assistant-restart-ai-engine', () => {
           void restartLocalEngine();
         }),
@@ -119,11 +128,7 @@ export default function App() {
           setDraggingFiles(false);
           const paths = e.payload?.paths ?? [];
           if (paths.length === 0) return;
-          const activeChatId = useChatStore.getState().getActiveChat().id;
-          for (const p of paths) {
-            const doc = await ingestFile(p);
-            if (doc) attachDocToChat(activeChatId, doc.path);
-          }
+          await indexAndAttach(paths, useChatStore.getState().getActiveChat().id);
         }),
       ];
 
@@ -141,10 +146,8 @@ export default function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, [
-    attachDocToChat,
     handleStreamContext,
     handleStreamToken,
-    ingestFile,
     openSettings,
     pushToast,
     restartLocalEngine,
@@ -152,6 +155,18 @@ export default function App() {
     setWindowMode,
     updateDownloadProgress,
   ]);
+
+  // Saving failed: say so once, instead of losing work silently.
+  useEffect(() => {
+    const warn = () =>
+      pushToast('error', 'Your latest changes could not be saved. Export a backup before closing DocuSage.', {
+        dedupeKey: 'storage-error',
+        durationMs: 15000,
+        action: { label: 'Open Backup', onClick: () => openSettings('backup') },
+      });
+    window.addEventListener('docusage-storage-error', warn);
+    return () => window.removeEventListener('docusage-storage-error', warn);
+  }, [openSettings, pushToast]);
 
   // Global keyboard workflows (Ctrl+K, Ctrl+/, Ctrl+Shift+V, Ctrl+N, Shift++/Shift+-, Escape)
   useEffect(() => {
@@ -176,7 +191,7 @@ export default function App() {
           e.preventDefault();
           const next = adjustAppOpacity(isIncreaseOpacity ? 0.1 : -0.1);
           const pct = Math.round(next * 100);
-          pushToast('info', `Window opacity: ${pct}% (Shift + / Shift -)`, {
+          pushToast('info', `Window opacity ${pct}%`, {
             dedupeKey: 'app-opacity',
             durationMs: 1800,
           });
@@ -187,6 +202,13 @@ export default function App() {
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(!useUiStore.getState().commandPaletteOpen);
+        return;
+      }
+
+      if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const ui = useUiStore.getState();
+        ui.setFilesView(ui.filesView ? null : 'find');
         return;
       }
 
@@ -205,7 +227,7 @@ export default function App() {
               appendQuoteToActiveDraft(text);
               setFocusSignal((n) => n + 1);
             } else {
-              pushToast('info', 'Clipboard is empty.');
+              pushToast('info', 'The clipboard has no text to paste.');
             }
           })
           .catch((err) => pushToast('error', String(err)));
@@ -221,6 +243,24 @@ export default function App() {
 
       if (e.key === 'Escape') {
         const ui = useUiStore.getState();
+        // Topmost first, so layered dialogs close one at a time.
+        const plan = useChatStore.getState().pendingPlans[0];
+        if (plan) {
+          void useChatStore.getState().cancelPlan(plan.planId);
+          return;
+        }
+        if (ui.readerId) {
+          ui.setReaderId(null);
+          return;
+        }
+        if (ui.removeFilePath) {
+          ui.setRemoveFilePath(null);
+          return;
+        }
+        if (ui.filesView) {
+          ui.setFilesView(null);
+          return;
+        }
         if (ui.commandPaletteOpen) {
           setCommandPaletteOpen(false);
           return;
@@ -277,6 +317,10 @@ export default function App() {
           {shortcutsOpen && <ShortcutsModal />}
         </Suspense>
         <SettingsModal />
+        <FilesDialog />
+        <RemoveFileDialog />
+        <PassageReader />
+        <ReviewDialog />
         <UpdateNotifier />
         <ToastStack />
       </div>

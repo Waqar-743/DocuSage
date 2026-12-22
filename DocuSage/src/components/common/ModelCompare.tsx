@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import { Columns2, Play, Plus, Trash2, X } from 'lucide-react';
-import { THEMES } from '../../lib/themes';
 import { useChatStore } from '../../stores/useChatStore';
 import { useProviderStore } from '../../stores/useProviderStore';
 import { useUiStore } from '../../stores/useUiStore';
@@ -9,11 +8,12 @@ import { ContextBadge } from '../chat/ContextBadge';
 import { Markdown } from '../chat/Markdown';
 import { StopButton } from '../chat/StopButton';
 import { LoadingDots } from './LoadingDots';
+import { Dialog, useTheme } from './ui';
 
 export const ModelCompare: React.FC = () => {
   const open = useUiStore((s) => s.compareOpen);
   const setOpen = useUiStore((s) => s.setCompareOpen);
-  const theme = useUiStore((s) => THEMES[s.theme]);
+  const theme = useTheme();
 
   const providers = useProviderStore((s) => s.providers);
   const connectedModel = useProviderStore((s) => s.connectedModel);
@@ -33,13 +33,13 @@ export const ModelCompare: React.FC = () => {
       {
         id: 't1',
         providerId: first?.id ?? 'local',
-        providerName: first?.name ?? 'Built-in Local (GGUF)',
+        providerName: first?.name ?? 'Offline model',
         model: first?.provider === 'local' ? connectedModel ?? 'local-gguf' : first?.model ?? '',
       },
       {
         id: 't2',
         providerId: second?.id ?? 'local',
-        providerName: second?.name ?? 'Built-in Local (GGUF)',
+        providerName: second?.name ?? 'Offline model',
         model: second?.provider === 'local' ? connectedModel ?? 'local-gguf' : second?.model ?? '',
       },
     ];
@@ -57,7 +57,7 @@ export const ModelCompare: React.FC = () => {
       {
         id: `t-${Date.now()}`,
         providerId: fallback?.id ?? 'local',
-        providerName: fallback?.name ?? 'Built-in Local',
+        providerName: fallback?.name ?? 'Offline model',
         model: fallback?.model ?? connectedModel ?? '',
       },
     ]);
@@ -81,21 +81,16 @@ export const ModelCompare: React.FC = () => {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-      role="dialog"
-      aria-label="Model Compare"
-    >
-      <div className={`w-full max-w-6xl h-[86vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden ${theme.surfaceElevated} ${theme.border} ${theme.text}`}>
+    <Dialog label="Model Compare" onClose={() => setOpen(false)} className="max-w-6xl h-[86vh] flex flex-col">
         <div className={`flex items-center justify-between px-5 py-3.5 border-b ${theme.border}`}>
           <div className="flex items-center gap-2.5">
             <Columns2 className={`w-4 h-4 ${theme.accentText}`} />
             <div>
-              <h2 className="text-sm font-semibold">Side-by-Side Model Compare</h2>
-              <p className={`text-[11px] ${theme.textMuted}`}>
-                Stream the same prompt to 2–4 models concurrently
+              <h2 className="text-[14px] font-semibold">Compare models</h2>
+              <p className={`text-xs ${theme.textMuted}`}>
+                Ask two to four models the same question at once
                 {activeChat.attachedDocPaths.length > 0
-                  ? ` · Using ${activeChat.attachedDocPaths.length} attached document(s)`
+                  ? `, using the ${activeChat.attachedDocPaths.length} file${activeChat.attachedDocPaths.length === 1 ? '' : 's'} in this chat`
                   : ''}
               </p>
             </div>
@@ -104,7 +99,7 @@ export const ModelCompare: React.FC = () => {
             type="button"
             onClick={() => setOpen(false)}
             aria-label="Close Model Compare"
-            className={`p-1.5 rounded-lg ${theme.hoverBg}`}
+            className={`p-1.5 rounded-md ${theme.textMuted} ${theme.hoverBg}`}
           >
             <X className="w-4 h-4" />
           </button>
@@ -122,6 +117,7 @@ export const ModelCompare: React.FC = () => {
                 <select
                   value={t.providerId}
                   onChange={(e) => updateTarget(idx, e.target.value)}
+                  aria-label={`Service for slot ${idx + 1}`}
                   className="bg-transparent outline-none text-xs font-medium"
                 >
                   {enabledProviders.map((p) => (
@@ -135,7 +131,8 @@ export const ModelCompare: React.FC = () => {
                   onChange={(e) =>
                     setTargets(targets.map((x, i) => (i === idx ? { ...x, model: e.target.value } : x)))
                   }
-                  placeholder="Model override"
+                  placeholder="Model (optional)"
+                  aria-label={`Model for slot ${idx + 1}`}
                   className={`w-32 bg-transparent border-l pl-2 outline-none text-[11px] ${theme.border}`}
                 />
                 {targets.length > 2 && (
@@ -157,7 +154,7 @@ export const ModelCompare: React.FC = () => {
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-dashed text-xs ${theme.border} ${theme.accentHoverBorder}`}
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Add Model</span>
+                <span>Add a model</span>
               </button>
             )}
           </div>
@@ -173,11 +170,11 @@ export const ModelCompare: React.FC = () => {
                   void runCompare(prompt, targets);
                 }
               }}
-              placeholder="Enter one prompt to benchmark offline local GGUF vs cloud models side by side…"
+              placeholder="Ask one question and compare how each model answers"
               className={`flex-1 rounded-xl border px-3 py-2 text-xs outline-none resize-none ${theme.inputBg} ${theme.border}`}
             />
             {isStreaming ? (
-              <StopButton onStop={() => void stopCompare()} label="Stop All" />
+              <StopButton onStop={() => void stopCompare()} label="Stop all" />
             ) : (
               <button
                 type="button"
@@ -232,22 +229,21 @@ export const ModelCompare: React.FC = () => {
               </div>
               <div className="flex-1 overflow-y-auto p-3.5 text-xs">
                 {col.isError ? (
-                  <p className="text-rose-400 whitespace-pre-wrap">{col.text}</p>
+                  <p className="text-rose-500 whitespace-pre-wrap">{col.text}</p>
                 ) : col.text ? (
                   <Markdown content={col.text} />
                 ) : col.isStreaming ? (
                   <div className="flex items-center gap-2 py-1">
                     <LoadingDots className={theme.accentText} label="Model loading response" />
-                    <span className={theme.textMuted}>Loading</span>
+                    <span className={theme.textMuted}>Thinking</span>
                   </div>
                 ) : (
-                  <span className={`opacity-50 ${theme.textMuted}`}>Waiting for prompt…</span>
+                  <span className={theme.textMuted}>The answer appears here.</span>
                 )}
               </div>
             </div>
           ))}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

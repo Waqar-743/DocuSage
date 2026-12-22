@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::providers::{AiProviderConfig, AiProviderKind};
 use crate::services::sse::{StreamDelta, StreamFormat, StreamParser};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub sender: String,
@@ -27,6 +27,59 @@ pub struct ChatTokenPayload {
     pub request_id: String,
     pub token: String,
     pub done: bool,
+    pub sequence: u64,
+    pub phase: &'static str,
+}
+
+pub struct ChatEvents<'a> {
+    app: &'a AppHandle,
+    request_id: &'a str,
+    sequence: u64,
+    outcome: &'static str,
+    cancel: CancellationToken,
+}
+
+impl<'a> ChatEvents<'a> {
+    pub fn new(app: &'a AppHandle, request_id: &'a str, cancel: CancellationToken) -> Self {
+        Self {
+            app,
+            request_id,
+            sequence: 0,
+            outcome: "error",
+            cancel,
+        }
+    }
+    pub fn token(&mut self, token: &str) {
+        if !self.cancel.is_cancelled() {
+            self.emit(token, "streaming", false)
+        }
+    }
+    pub fn finish(&mut self, stopped: bool) {
+        self.outcome = if stopped { "stopped" } else { "complete" };
+    }
+    fn emit(&mut self, token: &str, phase: &'static str, done: bool) {
+        self.sequence += 1;
+        let _ = self.app.emit(
+            "chat-token",
+            ChatTokenPayload {
+                request_id: self.request_id.into(),
+                token: token.into(),
+                phase,
+                done,
+                sequence: self.sequence,
+            },
+        );
+    }
+}
+impl Drop for ChatEvents<'_> {
+    fn drop(&mut self) {
+        let phase = if self.cancel.is_cancelled() {
+            "stopped"
+        } else {
+            self.outcome
+        };
+        self.emit("", phase, true);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +122,8 @@ pub struct AiHttpClient {
 impl AiHttpClient {
     pub fn new() -> Self {
         let stream_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .read_timeout(std::time::Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(8)
             .user_agent("DocuSage/2.0")
@@ -76,6 +131,8 @@ impl AiHttpClient {
             .expect("failed to construct stream reqwest client");
 
         let api_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .read_timeout(std::time::Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
@@ -133,7 +190,10 @@ fn bearer_headers(config: &AiProviderConfig, api_key: &str) -> Result<HeaderMap,
         }
     }
     if config.provider == AiProviderKind::OpenRouter {
-        headers.insert("HTTP-Referer", HeaderValue::from_static("https://docusage.app"));
+        headers.insert(
+            "HTTP-Referer",
+            HeaderValue::from_static("https://docusage.app"),
+        );
         headers.insert("X-Title", HeaderValue::from_static("DocuSage"));
     }
     Ok(headers)
@@ -147,7 +207,7 @@ fn to_openai_messages(system_prompt: &str, history: &[ChatMessage], prompt: &str
         } else {
             "assistant"
         };
-        let text = msg.text.trim();
+        let text = &msg.text;
         if !text.is_empty() {
             messages.push(serde_json::json!({ "role": role, "content": text }));
         }
@@ -156,7 +216,10 @@ fn to_openai_messages(system_prompt: &str, history: &[ChatMessage], prompt: &str
     messages
 }
 
-fn effective_base_url(config: &AiProviderConfig, local_base_url: Option<&str>) -> Result<String, String> {
+pub fn effective_base_url(
+    config: &AiProviderConfig,
+    local_base_url: Option<&str>,
+) -> Result<String, String> {
     if config.provider == AiProviderKind::Local {
         return local_base_url
             .map(|u| u.trim_end_matches('/').to_string())
@@ -165,15 +228,45 @@ fn effective_base_url(config: &AiProviderConfig, local_base_url: Option<&str>) -
                     .to_string()
             });
     }
-    config
-        .base_url
-        .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| "Base URL is required for this provider.".to_string())
+    validated_endpoint(config.base_url.as_deref().unwrap_or_default())
+}
+pub fn validated_endpoint(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid provider URL")?;
+    let host = url.host_str().ok_or("Missing host")?;
+    let private = matches!(host, "localhost" | "[::1]")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !(url.scheme() == "https" || (url.scheme() == "http" && private))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Use HTTPS or HTTP on loopback, without credentials, query or fragment.".into(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').into())
 }
 
-fn effective_model(config: &AiProviderConfig, model_override: Option<&str>) -> Result<String, String> {
+#[test]
+fn rejects_insecure_endpoints() {
+    for bad in [
+        "http://example.org",
+        "http://localhost.example.org",
+        "https://secret@host",
+        "file:///local",
+    ] {
+        assert!(validated_endpoint(bad).is_err());
+    }
+    assert!(validated_endpoint("http://127.0.0.1:1234").is_ok());
+}
+
+pub fn effective_model(
+    config: &AiProviderConfig,
+    model_override: Option<&str>,
+) -> Result<String, String> {
     if let Some(m) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
         return Ok(m.to_string());
     }
@@ -192,24 +285,20 @@ fn effective_model(config: &AiProviderConfig, model_override: Option<&str>) -> R
         .ok_or_else(|| "Model is required for this provider.".to_string())
 }
 
-/// Stream a chat completion from ANY configured provider with instant `CancellationToken` support.
-/// Emits `chat-token` events progressively and returns the accumulated reply.
-#[allow(clippy::too_many_arguments)]
-pub async fn stream_chat_completion(
-    app: &AppHandle,
-    http: &AiHttpClient,
+pub struct Payload {
+    pub url: String,
+    pub body: Vec<u8>,
+    format: StreamFormat,
+}
+pub fn chat_payload(
     config: &AiProviderConfig,
-    api_key: &str,
-    local_base_url: Option<&str>,
     model_override: Option<&str>,
     system_prompt: &str,
     history: &[ChatMessage],
     prompt: &str,
-    request_id: &str,
     grounded: bool,
-    cancel_token: CancellationToken,
-) -> Result<(String, bool), String> {
-    let base = effective_base_url(config, local_base_url)?;
+) -> Result<Payload, String> {
+    let base = effective_base_url(config, None)?;
     let model = effective_model(config, model_override)?;
     let temp = if grounded {
         config.temperature.min(0.25)
@@ -217,7 +306,7 @@ pub async fn stream_chat_completion(
         config.temperature
     };
 
-    let (response_fut, format) = match config.provider {
+    let (url, body, format) = match config.provider {
         AiProviderKind::Local
         | AiProviderKind::OpenAi
         | AiProviderKind::OpenRouter
@@ -231,12 +320,7 @@ pub async fn stream_chat_completion(
                 "temperature": temp,
                 "messages": to_openai_messages(system_prompt, history, prompt),
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .headers(bearer_headers(config, api_key)?)
-                .json(&body);
-            (req.send(), StreamFormat::OpenAiSse)
+            (url, body, StreamFormat::OpenAiSse)
         }
         AiProviderKind::Anthropic => {
             let url = format!("{base}/messages");
@@ -260,22 +344,23 @@ pub async fn stream_chat_completion(
                 "system": system_prompt,
                 "messages": messages,
             });
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            headers.insert(
-                "x-api-key",
-                HeaderValue::from_str(api_key.trim())
-                    .map_err(|e| format!("Invalid Anthropic API key header: {e}"))?,
-            );
-            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-            let req = http.stream_client.post(url).headers(headers).json(&body);
-            (req.send(), StreamFormat::AnthropicSse)
+            (url, body, StreamFormat::AnthropicSse)
         }
         AiProviderKind::GoogleGemini => {
+            if !model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                return Err("Invalid Gemini model ID".into());
+            }
             let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
             let mut contents = Vec::new();
             for msg in history {
-                let role = if msg.sender == "user" { "user" } else { "model" };
+                let role = if msg.sender == "user" {
+                    "user"
+                } else {
+                    "model"
+                };
                 if !msg.text.trim().is_empty() {
                     contents.push(serde_json::json!({
                         "role": role,
@@ -292,13 +377,7 @@ pub async fn stream_chat_completion(
                 "contents": contents,
                 "generationConfig": { "temperature": temp }
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .header(CONTENT_TYPE, "application/json")
-                .header("x-goog-api-key", api_key.trim())
-                .json(&body);
-            (req.send(), StreamFormat::GeminiSse)
+            (url, body, StreamFormat::GeminiSse)
         }
         AiProviderKind::OllamaLocal | AiProviderKind::OllamaRemote => {
             let url = format!("{base}/api/chat");
@@ -308,34 +387,52 @@ pub async fn stream_chat_completion(
                 "options": { "temperature": temp },
                 "messages": to_openai_messages(system_prompt, history, prompt),
             });
-            let req = http
-                .stream_client
-                .post(url)
-                .headers(bearer_headers(config, api_key)?)
-                .json(&body);
-            (req.send(), StreamFormat::OllamaNdjson)
+            (url, body, StreamFormat::OllamaNdjson)
         }
     };
 
+    Ok(Payload {
+        url,
+        body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+        format,
+    })
+}
+
+pub async fn stream_chat_completion(
+    events: &mut ChatEvents<'_>,
+    http: &AiHttpClient,
+    config: &AiProviderConfig,
+    api_key: &str,
+    payload: Payload,
+    cancel_token: CancellationToken,
+) -> Result<(String, bool), String> {
+    let Payload { url, body, format } = payload;
+    let req = http.stream_client.post(url).body(body);
+    let response_fut = match format {
+        StreamFormat::AnthropicSse => req
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-api-key", api_key.trim())
+            .header("anthropic-version", "2023-06-01"),
+        StreamFormat::GeminiSse => req
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-goog-api-key", api_key.trim()),
+        _ => req.headers(bearer_headers(config, api_key)?),
+    }
+    .send();
+
     let response = tokio::select! {
-        res = response_fut => res.map_err(|e| redact_secret(&format!("Provider request failed: {}", e.without_url()), api_key))?,
+        biased;
         _ = cancel_token.cancelled() => {
-            emit_done(app, request_id);
+
             return Ok((String::new(), true));
         }
+        res = response_fut => res.map_err(|e| redact_secret(&format!("Provider request failed: {}", e.without_url()), api_key))?,
     };
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = redact_secret(&body, api_key).chars().take(260).collect();
         return Err(format!(
-            "Provider returned HTTP {status}. {}",
-            if snippet.trim().is_empty() {
-                "Check the model, endpoint, and credentials.".to_string()
-            } else {
-                snippet
-            }
+            "Provider returned HTTP {status}. Check the model, endpoint, and credentials."
         ));
     }
 
@@ -365,17 +462,9 @@ pub async fn stream_chat_completion(
             match delta {
                 StreamDelta::Token(tok) if !tok.is_empty() => {
                     full_reply.push_str(&tok);
-                    let _ = app.emit(
-                        "chat-token",
-                        ChatTokenPayload {
-                            request_id: request_id.to_string(),
-                            token: tok,
-                            done: false,
-                        },
-                    );
+                    events.token(&tok);
                 }
                 StreamDelta::Done => {
-                    emit_done(app, request_id);
                     return Ok((full_reply.trim().to_string(), stopped));
                 }
                 _ => {}
@@ -385,35 +474,17 @@ pub async fn stream_chat_completion(
 
     if !stopped {
         for delta in parser.finish() {
-            if let StreamDelta::Token(tok) = delta {
-                if !tok.is_empty() {
+            match delta {
+                StreamDelta::Done => return Ok((full_reply.trim().to_string(), false)),
+                StreamDelta::Token(tok) => {
+                    events.token(&tok);
                     full_reply.push_str(&tok);
-                    let _ = app.emit(
-                        "chat-token",
-                        ChatTokenPayload {
-                            request_id: request_id.to_string(),
-                            token: tok,
-                            done: false,
-                        },
-                    );
                 }
             }
         }
+        return Err("Stream interrupted before the provider confirmed completion.".into());
     }
-
-    emit_done(app, request_id);
-    Ok((full_reply.trim().to_string(), stopped))
-}
-
-fn emit_done(app: &AppHandle, request_id: &str) {
-    let _ = app.emit(
-        "chat-token",
-        ChatTokenPayload {
-            request_id: request_id.to_string(),
-            token: String::new(),
-            done: true,
-        },
-    );
+    Ok((full_reply.trim().to_string(), true))
 }
 
 /// Dynamically fetch available models from a provider ("Verify & Fetch Models"),
@@ -428,7 +499,8 @@ pub async fn verify_and_fetch_provider_models(
     match config.provider {
         AiProviderKind::OllamaLocal | AiProviderKind::OllamaRemote => {
             let url = format!("{base}/api/tags");
-            let headers = bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
+            let headers =
+                bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
             let resp = http
                 .api_client
                 .get(url)
@@ -437,7 +509,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Ollama request failed ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Ollama request failed ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -452,10 +527,9 @@ pub async fn verify_and_fetch_provider_models(
                     "Connection Error: Ollama returned HTTP {status}."
                 )));
             }
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderFetchError::ConnectionError(format!("Invalid Ollama tags JSON: {e}")))?;
+            let json: Value = resp.json().await.map_err(|e| {
+                ProviderFetchError::ConnectionError(format!("Invalid Ollama tags JSON: {e}"))
+            })?;
             let mut models: Vec<ProviderModelInfo> = json["models"]
                 .as_array()
                 .into_iter()
@@ -479,7 +553,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach Google Gemini ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach Google Gemini ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -513,8 +590,7 @@ pub async fn verify_and_fetch_provider_models(
                     m["supportedGenerationMethods"]
                         .as_array()
                         .is_some_and(|arr| {
-                            arr.iter()
-                                .any(|v| v.as_str() == Some("generateContent"))
+                            arr.iter().any(|v| v.as_str() == Some("generateContent"))
                         })
                 })
                 .filter_map(|m| {
@@ -535,8 +611,11 @@ pub async fn verify_and_fetch_provider_models(
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-api-key",
-                HeaderValue::from_str(api_key.trim())
-                    .map_err(|_| ProviderFetchError::InvalidApiKey("Invalid API Key: Contains invalid header characters.".into()))?,
+                HeaderValue::from_str(api_key.trim()).map_err(|_| {
+                    ProviderFetchError::InvalidApiKey(
+                        "Invalid API Key: Contains invalid header characters.".into(),
+                    )
+                })?,
             );
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             let resp = http
@@ -547,7 +626,10 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach Anthropic ({})", e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach Anthropic ({})",
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -584,7 +666,8 @@ pub async fn verify_and_fetch_provider_models(
         _ => {
             // OpenAI, OpenRouter, LM Studio, Custom OpenAI-compatible
             let url = format!("{base}/models");
-            let headers = bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
+            let headers =
+                bearer_headers(config, api_key).map_err(ProviderFetchError::InvalidApiKey)?;
             let resp = http
                 .api_client
                 .get(url)
@@ -593,7 +676,11 @@ pub async fn verify_and_fetch_provider_models(
                 .await
                 .map_err(|e| {
                     ProviderFetchError::ConnectionError(redact_secret(
-                        &format!("Connection Error: Could not reach {} ({})", config.name, e.without_url()),
+                        &format!(
+                            "Connection Error: Could not reach {} ({})",
+                            config.name,
+                            e.without_url()
+                        ),
                         api_key,
                     ))
                 })?;
@@ -610,10 +697,9 @@ pub async fn verify_and_fetch_provider_models(
                     config.name
                 )));
             }
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderFetchError::ConnectionError(format!("Invalid models JSON: {e}")))?;
+            let json: Value = resp.json().await.map_err(|e| {
+                ProviderFetchError::ConnectionError(format!("Invalid models JSON: {e}"))
+            })?;
             let mut models: Vec<ProviderModelInfo> = json["data"]
                 .as_array()
                 .into_iter()

@@ -1,184 +1,125 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpenText,
   Columns2,
   Cpu,
-  Database,
+  FileUp,
+  KeyRound,
   Keyboard,
+  Laptop,
   Maximize2,
   MessageSquare,
   Minimize2,
   Palette,
   Plus,
   Search,
-  Settings,
+  SearchCheck,
   Sparkles,
-  WifiOff,
 } from 'lucide-react';
-import { APPEARANCE_OPTIONS, THEMES } from '../../lib/themes';
+import { APPEARANCE_OPTIONS } from '../../lib/themes';
+import { useAttachFiles } from '../../hooks/useAttachFiles';
 import { useChatStore } from '../../stores/useChatStore';
 import { useProviderStore } from '../../stores/useProviderStore';
 import { useUiStore } from '../../stores/useUiStore';
+import { Dialog, useTheme } from './ui';
 
 type PaletteAction = {
   id: string;
   group: string;
   label: string;
   hint?: string;
-  icon: React.ReactNode;
+  icon: React.ComponentType<{ className?: string }>;
   run: () => void;
 };
 
+const GROUP_ORDER = ['Actions', 'Chats', 'Models', 'Settings', 'Themes'];
+
 export const CommandPalette: React.FC = () => {
+  const theme = useTheme();
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
-  const theme = useUiStore((s) => THEMES[s.theme]);
   const setTheme = useUiStore((s) => s.setTheme);
   const windowMode = useUiStore((s) => s.windowMode);
   const toggleWindowMode = useUiStore((s) => s.toggleWindowMode);
   const openSettings = useUiStore((s) => s.openSettings);
   const setCompareOpen = useUiStore((s) => s.setCompareOpen);
-  const setRagDebugOpen = useUiStore((s) => s.setRagDebugOpen);
+  const setSourcesOpen = useUiStore((s) => s.setRagDebugOpen);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+  const setFilesView = useUiStore((s) => s.setFilesView);
 
   const chats = useChatStore((s) => s.chats);
   const createChat = useChatStore((s) => s.createChat);
   const setActiveChat = useChatStore((s) => s.setActiveChat);
-
   const providers = useProviderStore((s) => s.providers);
   const setActiveProvider = useProviderStore((s) => s.setActiveProvider);
+  const attachFiles = useAttachFiles();
 
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setSelectedIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }, [open]);
 
   const actions = useMemo<PaletteAction[]>(() => {
     const list: PaletteAction[] = [
-      {
-        id: 'new-chat',
-        group: 'Actions',
-        label: 'New Chat',
-        hint: 'Ctrl+N',
-        icon: <Plus className="w-4 h-4 text-emerald-400" />,
-        run: () => createChat(),
-      },
+      { id: 'new-chat', group: 'Actions', label: 'New chat', hint: 'Ctrl+N', icon: Plus, run: () => createChat() },
+      { id: 'attach', group: 'Actions', label: 'Add files to this chat', icon: FileUp, run: () => void attachFiles() },
+      { id: 'sources', group: 'Actions', label: 'Show sources', icon: BookOpenText, run: () => setSourcesOpen(true) },
+      { id: 'find', group: 'Actions', label: 'Find in files', hint: 'Ctrl+Shift+F', icon: SearchCheck, run: () => setFilesView('find') },
+      { id: 'compare-files', group: 'Actions', label: 'Compare two files', icon: Columns2, run: () => setFilesView('compare') },
+      { id: 'compare', group: 'Actions', label: 'Compare models on one question', icon: Columns2, run: () => setCompareOpen(true) },
       {
         id: 'toggle-mode',
-        group: 'Window',
-        label: windowMode === 'spotlight' ? 'Expand to Dashboard' : 'Collapse to Spotlight',
-        icon: windowMode === 'spotlight' ? <Maximize2 className="w-4 h-4" /> : <Minimize2 className="w-4 h-4" />,
+        group: 'Actions',
+        label: windowMode === 'spotlight' ? 'Open the full window' : 'Switch to the small Spotlight window',
+        icon: windowMode === 'spotlight' ? Maximize2 : Minimize2,
         run: () => void toggleWindowMode(),
       },
-      {
-        id: 'compare',
-        group: 'Workflows',
-        label: 'Open Model Compare (Side-by-Side)',
-        hint: '2–4 models',
-        icon: <Columns2 className="w-4 h-4 text-sky-400" />,
-        run: () => setCompareOpen(true),
-      },
-      {
-        id: 'rag-debug',
-        group: 'Workflows',
-        label: 'Toggle Smart Context & RAG Inspector',
-        icon: <Database className="w-4 h-4 text-violet-400" />,
-        run: () => setRagDebugOpen(true),
-      },
-      {
-        id: 'offline-local',
-        group: 'Models',
-        label: 'Switch to Offline models',
-        icon: <WifiOff className="w-4 h-4 text-emerald-400" />,
-        run: () => void setActiveProvider('local'),
-      },
-      {
-        id: 'settings-local',
-        group: 'Settings',
-        label: 'Manage Offline models',
-        icon: <Cpu className="w-4 h-4" />,
-        run: () => openSettings('localRuntime'),
-      },
-      {
-        id: 'settings-providers',
-        group: 'Settings',
-        label: 'Configure Cloud & Ollama Providers',
-        icon: <Settings className="w-4 h-4" />,
-        run: () => openSettings('providers'),
-      },
-      {
-        id: 'shortcuts',
-        group: 'Help',
-        label: 'Keyboard Shortcuts',
-        hint: 'Ctrl+/',
-        icon: <Keyboard className="w-4 h-4" />,
-        run: () => setShortcutsOpen(true),
-      },
+      { id: 'offline-local', group: 'Models', label: 'Use the offline model on this computer', icon: Laptop, run: () => void setActiveProvider('local') },
+      { id: 'settings-local', group: 'Settings', label: 'Offline models', icon: Cpu, run: () => openSettings('localRuntime') },
+      { id: 'settings-providers', group: 'Settings', label: 'Online services and API keys', icon: KeyRound, run: () => openSettings('providers') },
+      { id: 'shortcuts', group: 'Settings', label: 'Keyboard shortcuts', hint: 'Ctrl+/', icon: Keyboard, run: () => setShortcutsOpen(true) },
     ];
 
     for (const p of providers.filter((x) => x.enabled && x.id !== 'local')) {
       list.push({
         id: `provider-${p.id}`,
         group: 'Models',
-        label: `Switch provider → ${p.name}`,
+        label: `Use ${p.name}`,
         hint: p.model ?? undefined,
-        icon: <Sparkles className="w-4 h-4 text-sky-400" />,
+        icon: Sparkles,
         run: () => void setActiveProvider(p.id),
       });
     }
-
     for (const opt of APPEARANCE_OPTIONS) {
-      list.push({
-        id: `theme-${opt.key}`,
-        group: 'Themes',
-        label: `Switch Theme → ${opt.label}`,
-        hint: opt.description,
-        icon: <Palette className={`w-4 h-4 ${theme.accentText}`} />,
-        run: () => setTheme(opt.key),
-      });
+      list.push({ id: `theme-${opt.key}`, group: 'Themes', label: `${opt.label} theme`, icon: Palette, run: () => setTheme(opt.key) });
     }
-
     for (const c of chats.slice(0, 12)) {
       list.push({
         id: `chat-${c.id}`,
         group: 'Chats',
         label: c.name,
-        hint: c.attachedDocPaths.length > 0 ? `${c.attachedDocPaths.length} doc(s)` : undefined,
-        icon: <MessageSquare className="w-4 h-4 opacity-70" />,
+        hint: c.attachedDocPaths.length > 0 ? `${c.attachedDocPaths.length} file${c.attachedDocPaths.length === 1 ? '' : 's'}` : undefined,
+        icon: MessageSquare,
         run: () => setActiveChat(c.id),
       });
     }
 
     const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q) ||
-        (item.hint?.toLowerCase().includes(q) ?? false),
-    );
-  }, [
-    chats,
-    createChat,
-    openSettings,
-    providers,
-    query,
-    setActiveChat,
-    setActiveProvider,
-    setCompareOpen,
-    setRagDebugOpen,
-    setShortcutsOpen,
-    setTheme,
-    theme.accentText,
-    toggleWindowMode,
-    windowMode,
-  ]);
+    const filtered = q
+      ? list.filter((a) => a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) || (a.hint?.toLowerCase().includes(q) ?? false))
+      : list;
+    return filtered.sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group));
+  }, [attachFiles, chats, createChat, openSettings, providers, query, setActiveChat, setActiveProvider, setCompareOpen, setFilesView, setShortcutsOpen, setSourcesOpen, setTheme, toggleWindowMode, windowMode]);
+
+  useEffect(() => {
+    listRef.current?.querySelector(`[data-idx="${selectedIdx}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx]);
 
   if (!open) return null;
 
@@ -189,74 +130,71 @@ export const CommandPalette: React.FC = () => {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-start justify-center pt-[14vh] px-4"
-      onClick={() => setOpen(false)}
-      role="dialog"
-      aria-label="Command Palette"
-    >
-      <div
-        className={`w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden ${theme.surfaceElevated} ${theme.border} ${theme.text}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className={`flex items-center gap-2.5 px-4 py-3 border-b ${theme.border}`}>
-          <Search className="w-4 h-4 opacity-70 shrink-0" />
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIdx(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setSelectedIdx((i) => Math.min(i + 1, Math.max(0, actions.length - 1)));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setSelectedIdx((i) => Math.max(0, i - 1));
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                execute(actions[selectedIdx]);
-              } else if (e.key === 'Escape') {
-                setOpen(false);
-              }
-            }}
-            placeholder="Type a command, switch models or themes, or jump to a chat…"
-            className="flex-1 bg-transparent outline-none text-sm"
-          />
-          <kbd className={`text-[10px] px-1.5 py-0.5 rounded ${theme.badgeBg}`}>ESC</kbd>
-        </div>
-
-        <div className="max-h-80 overflow-y-auto p-1.5">
-          {actions.length === 0 ? (
-            <div className={`py-8 text-center text-xs ${theme.textMuted}`}>No matching commands or chats.</div>
-          ) : (
-            actions.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => execute(item)}
-                onMouseEnter={() => setSelectedIdx(idx)}
-                className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-xl text-left text-xs transition-colors border ${
-                  idx === selectedIdx ? theme.accentSoft : `border-transparent ${theme.hoverBg}`
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {item.icon}
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">{item.label}</div>
-                    <div className={`text-[10.5px] ${theme.textMuted}`}>{item.group}</div>
-                  </div>
-                </div>
-                {item.hint && (
-                  <span className={`text-[10.5px] shrink-0 ${theme.textMuted}`}>{item.hint}</span>
-                )}
-              </button>
-            ))
-          )}
-        </div>
+    <Dialog label="Command Palette" onClose={() => setOpen(false)} position="top" className="max-w-lg">
+      <div className={`flex items-center gap-2.5 px-4 h-12 border-b ${theme.border}`}>
+        <Search className={`w-4 h-4 shrink-0 ${theme.textMuted}`} />
+        <input
+          autoFocus
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="ds-palette-list"
+          aria-activedescendant={actions[selectedIdx] ? `ds-cmd-${actions[selectedIdx].id}` : undefined}
+          aria-label="Search commands"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setSelectedIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setSelectedIdx((i) => Math.min(i + 1, Math.max(0, actions.length - 1)));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setSelectedIdx((i) => Math.max(0, i - 1));
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              execute(actions[selectedIdx]);
+            }
+          }}
+          placeholder="Search commands, chats, models and themes"
+          className="ds-bare-input flex-1 bg-transparent text-[14px]"
+        />
+        <kbd className="ds-kbd">Esc</kbd>
       </div>
-    </div>
+
+      <div ref={listRef} id="ds-palette-list" role="listbox" aria-label="Commands" className="max-h-[min(360px,55vh)] overflow-y-auto p-1.5">
+        {actions.length === 0 ? (
+          <div className={`py-8 text-center text-[13px] ${theme.textMuted}`}>Nothing matches “{query}”.</div>
+        ) : (
+          actions.map((item, idx) => {
+            const Icon = item.icon;
+            const newGroup = idx === 0 || actions[idx - 1].group !== item.group;
+            return (
+              <React.Fragment key={item.id}>
+                {newGroup && <div className={`px-2.5 pt-2.5 pb-1 text-xs font-medium ${theme.textMuted}`}>{item.group}</div>}
+                <div
+                  id={`ds-cmd-${item.id}`}
+                  role="option"
+                  aria-selected={idx === selectedIdx}
+                  data-idx={idx}
+                  onClick={() => execute(item)}
+                  onMouseMove={() => idx !== selectedIdx && setSelectedIdx(idx)}
+                  className={`flex items-center justify-between gap-3 px-2.5 h-9 rounded-md text-[13px] cursor-pointer ${
+                    idx === selectedIdx ? theme.subtleBg : ''
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className={`w-4 h-4 shrink-0 ${idx === selectedIdx ? theme.accentText : theme.textMuted}`} />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.hint && <span className={`text-xs shrink-0 truncate max-w-[40%] ${theme.textMuted}`}>{item.hint}</span>}
+                </div>
+              </React.Fragment>
+            );
+          })
+        )}
+      </div>
+    </Dialog>
   );
 };

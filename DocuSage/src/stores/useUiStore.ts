@@ -38,7 +38,17 @@ type UiState = {
   shortcutsOpen: boolean;
   compareOpen: boolean;
   ragDebugOpen: boolean;
+  /** Answer whose sources are shown in the Sources panel (null: the latest answer in the chat). */
+  sourcesRequestId: string | null;
+  /** Passage to scroll to and highlight in the Sources panel. */
+  sourcesFocusIndex: number | null;
   isDraggingFiles: boolean;
+  /** Search window: find passages in files, or compare two files. */
+  filesView: 'find' | 'compare' | null;
+  /** Passage open in the reader. */
+  readerId: string | null;
+  /** File waiting for the user to confirm its removal. */
+  removeFilePath: string | null;
   toasts: ToastItem[];
 
   hydrateAssistant: () => Promise<void>;
@@ -62,7 +72,11 @@ type UiState = {
   setShortcutsOpen: (open: boolean) => void;
   setCompareOpen: (open: boolean) => void;
   setRagDebugOpen: (open: boolean) => void;
+  openSources: (requestId: string | null, index?: number | null) => void;
   setDraggingFiles: (dragging: boolean) => void;
+  setFilesView: (view: 'find' | 'compare' | null) => void;
+  setReaderId: (id: string | null) => void;
+  setRemoveFilePath: (path: string | null) => void;
   pushToast: (kind: ToastItem['kind'], message: string, opts?: PushToastOptions) => void;
   dismissToast: (id: string) => void;
 };
@@ -102,7 +116,12 @@ export const useUiStore = create<UiState>((set, get) => ({
   shortcutsOpen: false,
   compareOpen: false,
   ragDebugOpen: false,
+  sourcesRequestId: null,
+  sourcesFocusIndex: null,
   isDraggingFiles: false,
+  filesView: null,
+  readerId: null,
+  removeFilePath: null,
   toasts: [],
 
   hydrateAssistant: async () => {
@@ -139,7 +158,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setWindowMode: async (mode, syncBackend = true) => {
-    set({ windowMode: mode });
+    set((s) => ({ windowMode: mode, assistantSettings: { ...s.assistantSettings, windowMode: mode } }));
     if (syncBackend) {
       try {
         await api.setAssistantWindowMode(mode);
@@ -168,19 +187,20 @@ export const useUiStore = create<UiState>((set, get) => ({
     try {
       const actual = await api.setAutostartEnabled(enabled);
       set({ autostartEnabled: actual });
-      get().pushToast('success', actual ? 'Autostart enabled (--hidden).' : 'Autostart disabled.');
+      get().pushToast('success', actual ? 'DocuSage will start when you sign in.' : 'DocuSage will no longer start when you sign in.');
     } catch (err) {
-      get().pushToast('error', `Autostart error: ${String(err)}`);
+      get().pushToast('error', `Couldn't change the start-up setting: ${String(err)}`);
     }
   },
 
   saveAssistantSettings: async (settings) => {
     try {
-      const saved = await api.saveAssistantSettings(settings);
-      set({ assistantSettings: saved, windowMode: saved.windowMode });
-      get().pushToast('success', 'Shortcut & window settings saved.');
+      // The window mode belongs to the live window, never to a settings draft.
+      const saved = await api.saveAssistantSettings({ ...settings, windowMode: get().windowMode });
+      set({ assistantSettings: saved });
+      get().pushToast('success', 'Settings saved.', { dedupeKey: 'assistant-settings-saved' });
     } catch (err) {
-      get().pushToast('error', `Failed to save settings: ${String(err)}`);
+      get().pushToast('error', `Couldn't save settings: ${String(err)}`);
     }
   },
 
@@ -228,8 +248,14 @@ export const useUiStore = create<UiState>((set, get) => ({
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setCompareOpen: (compareOpen) => set({ compareOpen }),
-  setRagDebugOpen: (ragDebugOpen) => set({ ragDebugOpen }),
+  setRagDebugOpen: (ragDebugOpen) =>
+    set(ragDebugOpen ? { ragDebugOpen } : { ragDebugOpen, sourcesRequestId: null, sourcesFocusIndex: null }),
+  openSources: (sourcesRequestId, index = null) =>
+    set({ ragDebugOpen: true, sourcesRequestId, sourcesFocusIndex: index }),
   setDraggingFiles: (isDraggingFiles) => set({ isDraggingFiles }),
+  setFilesView: (filesView) => set({ filesView }),
+  setReaderId: (readerId) => set({ readerId }),
+  setRemoveFilePath: (removeFilePath) => set({ removeFilePath }),
 
   pushToast: (kind, message, opts) => {
     const dedupeKey = opts?.dedupeKey ?? `${kind}:${message.trim()}`;

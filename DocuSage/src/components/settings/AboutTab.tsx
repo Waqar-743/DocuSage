@@ -1,10 +1,9 @@
 import React from 'react';
-import { CheckCircle2, ExternalLink, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import docusageLogo from '../../assets/docusage-logo.png';
-import * as api from '../../lib/api';
-import { THEMES } from '../../lib/themes';
-import { useUiStore } from '../../stores/useUiStore';
-import { RELEASES_URL, useUpdateStore } from '../../stores/useUpdateStore';
+import { ExternalLink } from 'lucide-react';
+import docusageLogo from '../../assets/logo-mark.svg';
+import { explainError } from '../../lib/explain';
+import { useUpdateStore } from '../../stores/useUpdateStore';
+import { useTheme } from '../common/ui';
 
 function formatChecked(ts: number | null): string {
   if (!ts) return 'Not checked yet';
@@ -15,94 +14,66 @@ function formatChecked(ts: number | null): string {
 }
 
 export const AboutTab: React.FC = () => {
-  const theme = useUiStore((s) => THEMES[s.theme]);
+  const theme = useTheme();
   const currentVersion = useUpdateStore((s) => s.currentVersion);
   const status = useUpdateStore((s) => s.status);
   const info = useUpdateStore((s) => s.info);
   const lastCheckedAt = useUpdateStore((s) => s.lastCheckedAt);
   const error = useUpdateStore((s) => s.error);
   const checkForUpdates = useUpdateStore((s) => s.checkForUpdates);
-  const openPopup = useUpdateStore((s) => s.openPopup);
+  const openDownloadPage = useUpdateStore((s) => s.openDownloadPage);
 
-  const checking = status === 'checking';
+  const headline =
+    status === 'checking'
+      ? 'Checking for updates'
+      : status === 'available' && info
+        ? `Version ${info.version} is out`
+        : status === 'error'
+          ? 'Couldn’t check for updates'
+          : status === 'upToDate'
+            ? 'You have the latest version'
+            : 'Updates';
 
   return (
-    <div className="space-y-5 max-w-2xl">
-      <div className={`rounded-2xl border p-5 flex items-center gap-4 ${theme.surfaceBg} ${theme.border}`}>
-        <img src={docusageLogo} alt="" className="w-14 h-14 rounded-2xl object-contain" />
-        <div className="min-w-0">
-          <div className="text-lg font-semibold tracking-tight">DocuSage</div>
-          <div className={`text-xs mt-0.5 ${theme.textMuted}`}>
-            Version {currentVersion} · Private AI document chat
-          </div>
+    <div className="max-w-2xl space-y-5">
+      <div className="flex items-center gap-3.5">
+        <img src={docusageLogo} alt="" className="w-11 h-11 rounded-xl object-contain" />
+        <div>
+          <p className="text-[15px] font-semibold">DocuSage</p>
+          <p className={`text-[13px] ${theme.textMuted}`}>Version {currentVersion}</p>
         </div>
       </div>
 
-      <section className={`rounded-2xl border p-5 space-y-4 ${theme.surfaceBg} ${theme.border}`}>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-semibold">Software updates</h3>
-            <p className={`text-xs mt-1 leading-relaxed ${theme.textMuted}`}>
-              DocuSage checks for new releases in the background and installs them in place, with no
-              uninstalling. Your chats, documents and downloaded models are kept.
+      <div className={`rounded-lg border px-4 py-3 ${theme.border} ${theme.surfaceBg}`}>
+        <div className="flex items-center justify-between gap-4" role="status">
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium">{headline}</p>
+            <p className={`text-xs mt-0.5 ${theme.textMuted}`}>
+              {error ? explainError(error).detail : formatChecked(lastCheckedAt)}
             </p>
           </div>
+          <button
+            type="button"
+            disabled={status === 'checking'}
+            onClick={() => void checkForUpdates()}
+            className={`h-8 px-3 rounded-md border text-[13px] shrink-0 disabled:opacity-50 ${theme.border} ${theme.hoverBg}`}
+          >
+            Check now
+          </button>
         </div>
-
-        <div className={`rounded-xl border px-4 py-3 flex items-center gap-3 ${theme.subtleBg} ${theme.border}`}>
-          {checking ? (
-            <Loader2 className={`w-4 h-4 animate-spin ${theme.accentText}`} />
-          ) : status === 'available' || status === 'ready' ? (
-            <Sparkles className={`w-4 h-4 ${theme.accentText}`} />
-          ) : (
-            <CheckCircle2 className={`w-4 h-4 ${theme.accentText}`} />
-          )}
-          <div className="flex-1 min-w-0">
-            <div className="text-[13px] font-medium">
-              {checking
-                ? 'Checking for updates…'
-                : status === 'available' && info
-                  ? `Version ${info.version} is available`
-                  : status === 'ready' && info
-                    ? `Version ${info.version} installed, restart to finish`
-                    : status === 'error'
-                      ? 'Couldn’t reach the update server'
-                      : 'You’re on the latest version'}
-            </div>
-            <div className={`text-[11px] mt-0.5 ${theme.textMuted}`}>
-              {status === 'error' && error ? error : formatChecked(lastCheckedAt)}
-            </div>
-          </div>
-          {status === 'available' || status === 'ready' ? (
-            <button
-              type="button"
-              onClick={openPopup}
-              className={`px-3 py-1.5 rounded-lg text-xs ${theme.accent}`}
-            >
-              {status === 'ready' ? 'Restart' : 'Update'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void checkForUpdates()}
-              disabled={checking}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium disabled:opacity-50 ${theme.border} ${theme.hoverBg}`}
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Check now
-            </button>
-          )}
-        </div>
-
+        <p className={`mt-3 text-xs leading-relaxed ${theme.textMuted}`}>
+          DocuSage asks GitHub for the newest version every few hours, unless offline-only mode is on. You download and
+          run the installer yourself. Your chats, files and models are kept.
+        </p>
         <button
           type="button"
-          onClick={() => void api.openExternalUrl(RELEASES_URL)}
-          className={`inline-flex items-center gap-1.5 text-xs font-medium ${theme.accentText} hover:underline`}
+          onClick={() => void openDownloadPage()}
+          className={`mt-2 inline-flex items-center gap-1.5 text-[13px] font-medium hover:underline ${theme.accentText}`}
         >
-          Release notes on GitHub
-          <ExternalLink className="w-3 h-3" />
+          Downloads and release notes
+          <ExternalLink className="w-3.5 h-3.5" />
         </button>
-      </section>
+      </div>
     </div>
   );
 };

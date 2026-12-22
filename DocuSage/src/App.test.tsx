@@ -6,6 +6,8 @@ import { useChatStore } from './stores/useChatStore';
 import { useDocumentStore } from './stores/useDocumentStore';
 import { useProviderStore } from './stores/useProviderStore';
 import { useUiStore } from './stores/useUiStore';
+import { isNewerVersion, releaseFrom } from './stores/useUpdateStore';
+import type { ChatPlan } from './types';
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 
@@ -85,6 +87,10 @@ vi.mock('./lib/api', async (original) => {
     getConnectedModel: vi.fn(async () => 'test.gguf'),
     getModelsDir: vi.fn(async () => '/tmp/models'),
     chatSend: vi.fn(),
+    prepareChat: vi.fn(),
+    confirmChat: vi.fn(),
+    checkForUpdates: vi.fn(async () => 'You are using the latest release (3.0.0).'),
+    openExternalUrl: vi.fn(async () => {}),
     stopChat: vi.fn(async () => {}),
     hideAssistantWindow: vi.fn(async () => {}),
     setAssistantFocusGuard: vi.fn(async () => {}),
@@ -145,6 +151,9 @@ beforeEach(() => {
     shortcutsOpen: false,
     compareOpen: false,
     ragDebugOpen: false,
+    filesView: null,
+    readerId: null,
+    removeFilePath: null,
     sidebarTab: 'chats',
     toasts: [],
   });
@@ -207,14 +216,14 @@ test('Escape closes settings without hiding the assistant', async () => {
   expect(api.hideAssistantWindow).not.toHaveBeenCalled();
 });
 
-test('RAG reset surfaces storage failure instead of claiming success', async () => {
+test('document search reset surfaces storage failure instead of claiming success', async () => {
   vi.mocked(api.saveRagConfig).mockRejectedValueOnce('Disk full');
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  fireEvent.click(screen.getByRole('button', { name: 'RAG & Context' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Document search' }));
   fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
   expect(await screen.findByText('Failed to reset RAG settings: Disk full')).toBeTruthy();
-  expect(screen.queryByText('Reset to defaults.')).toBeNull();
+  expect(screen.queryByText('Back to the recommended settings.')).toBeNull();
 });
 
 test('deleting an indexed document removes it from backend and UI', async () => {
@@ -231,9 +240,95 @@ test('deleting an indexed document removes it from backend and UI', async () => 
     },
   ]);
   await ready();
-  fireEvent.click(screen.getByRole('button', { name: /Docs/ }));
+  fireEvent.click(screen.getByRole('tab', { name: /Docs/ }));
   const remove = await screen.findByRole('button', { name: 'Delete document guide.pdf' });
   fireEvent.click(remove);
+  // First click only asks for confirmation.
+  expect(api.deleteDocument).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove file' }));
   await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/guide.pdf'));
   expect(screen.queryByText('guide.pdf')).toBeNull();
+});
+
+test('deleting a chat asks for confirmation first', async () => {
+  await ready();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete chat First chat' }));
+  expect(screen.getByRole('button', { name: 'First chat' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete: Delete chat First chat' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'First chat' })).toBeNull());
+});
+
+test('removing a document detaches it from every chat that used it', async () => {
+  vi.mocked(api.listIndexedDocuments).mockResolvedValueOnce([
+    { id: '/tmp/a.md', path: '/tmp/a.md', name: 'a.md', chunkCount: 1, charCount: 10, embeddingModel: null, hasEmbeddings: false, updatedAt: 1 },
+  ]);
+  await ready();
+  const firstId = useChatStore.getState().activeChatId;
+  useChatStore.getState().attachDocToChat(firstId, '/tmp/a.md');
+  act(() => {
+    useChatStore.getState().createChat();
+  });
+  const secondId = useChatStore.getState().activeChatId;
+  useChatStore.getState().attachDocToChat(secondId, '/tmp/a.md');
+
+  fireEvent.click(screen.getByRole('tab', { name: /Docs/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete document a.md' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove file' }));
+  await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/a.md'));
+  await waitFor(() =>
+    expect(useChatStore.getState().chats.every((c) => !c.attachedDocPaths.includes('/tmp/a.md'))).toBe(true),
+  );
+});
+
+function plan(requestId: string): ChatPlan {
+  return {
+    planId: 'plan-1',
+    requestId,
+    destination: 'https://api.example.com/v1/chat/completions',
+    model: 'big-model',
+    prompt: 'Is this private?',
+    systemPrompt: 'Use only these passages: the secret passage',
+    history: [],
+    expiresAt: Date.now() + 60_000,
+    telemetry: { requestId, mode: 'full', estimatedTokens: 1, totalChars: 1, documentCount: 1, citations: [] },
+  };
+}
+
+test('an online request is shown in full and only sent after approval', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async (req) => plan(req.requestId));
+  vi.mocked(api.confirmChat).mockResolvedValue({ reply: 'Approved answer', stopped: false, telemetry: plan('x').telemetry });
+  await ready();
+  act(() => void useChatStore.getState().sendMessage('Is this private?', { providerId: 'remote' }));
+
+  const dialog = await screen.findByRole('dialog', { name: 'Review before sending' });
+  expect(dialog.textContent).toContain('api.example.com');
+  act(() => useUiStore.getState().pushToast('info', 'Covering notice'));
+  expect(screen.queryByText('Covering notice')).toBeNull();
+  expect(dialog.textContent).toContain('the secret passage');
+  expect(dialog.textContent).toContain('whole text of at least one file');
+  expect(document.activeElement?.tagName).toBe('H2');
+  expect(api.confirmChat).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  expect(await screen.findByText('Approved answer')).toBeTruthy();
+  expect(api.confirmChat).toHaveBeenCalledWith('plan-1', true);
+});
+
+test('Escape in the review sends nothing and offers the question again', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async (req) => plan(req.requestId));
+  await ready();
+  act(() => void useChatStore.getState().sendMessage('Is this private?', { providerId: 'remote' }));
+  await screen.findByRole('dialog', { name: 'Review before sending' });
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(await screen.findByText('Not sent')).toBeTruthy();
+  expect(screen.queryByRole('dialog', { name: 'Review before sending' })).toBeNull();
+  expect(api.confirmChat).not.toHaveBeenCalled();
+  expect(api.hideAssistantWindow).not.toHaveBeenCalled();
+});
+
+test('update messages only announce a release that is newer', () => {
+  expect(releaseFrom('You are using the latest release (3.0.0).')).toBeNull();
+  expect(releaseFrom('Latest GitHub release: v3.1.0. Installed: 3.0.0. Download updates from GitHub Releases.')).toBe('3.1.0');
+  expect(isNewerVersion('3.1.0', '3.0.9')).toBe(true);
+  expect(isNewerVersion('2.9.0', '3.0.0')).toBe(false);
 });

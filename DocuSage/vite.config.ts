@@ -12,9 +12,9 @@ const base = process.env.VITE_BASE || "/";
 /**
  * When building for the Tauri desktop app (`--mode desktop`):
  * 1. Rewrite index.html BEFORE Vite scans entry scripts (`order: 'pre'`) so
- *    only `src/main-desktop.tsx` is bundled — `MarketingSite.tsx` and
- *    `MarketingSite.css` are 100% excluded from `dist/`.
- * 2. Strip marketing SEO tags and `/media/*` references.
+ *    only `src/main-desktop.tsx` is bundled — the website in
+ *    `src/site` is excluded from `dist/`.
+ * 2. Strip the website metadata.
  */
 function desktopEntryPlugin(): Plugin {
   const desktopEntry = path.resolve(__dirname, "src/main-desktop.tsx");
@@ -65,7 +65,7 @@ export default defineConfig(({ command, mode }) => {
       __APP_VERSION__: JSON.stringify(appVersion),
     },
     base: isDesktopBuild ? (command === "build" ? "./" : "/") : base,
-    // Exclude public/media/* (~500 KB of marketing screenshots) from desktop bundle
+    // Website-only files (favicon, social image) stay out of the desktop bundle
     publicDir: isDesktopBuild ? false : "public",
 
     build: {

@@ -66,9 +66,7 @@ impl StreamParser {
                     }
                 }
                 _ => {
-                    if let Some(delta) = self.parse_sse_event_block(&remainder) {
-                        out.push(delta);
-                    }
+                    self.push_event(&remainder, &mut out);
                 }
             }
         }
@@ -142,11 +140,28 @@ impl StreamParser {
 
             let block = self.text_buf[..idx].to_string();
             self.text_buf.drain(..idx + sep_len);
-            if let Some(delta) = self.parse_sse_event_block(&block) {
-                deltas.push(delta);
-            }
+            self.push_event(&block, &mut deltas);
         }
         deltas
+    }
+
+    fn push_event(&self, block: &str, out: &mut Vec<StreamDelta>) {
+        // Gemini may send the final token and finishReason in one event.
+        if let Some(delta) = self.parse_sse_event_block(block) {
+            out.push(delta)
+        }
+        if self.format == StreamFormat::GeminiSse {
+            let data = block
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Ok(json) = serde_json::from_str::<Value>(&data) {
+                if json["candidates"][0]["finishReason"] == "STOP" {
+                    out.push(StreamDelta::Done)
+                }
+            }
+        }
     }
 
     fn parse_sse_event_block(&self, block: &str) -> Option<StreamDelta> {
@@ -308,9 +323,21 @@ mod tests {
     }
 
     #[test]
+    fn gemini_final_token_precedes_completion() {
+        let mut parser = StreamParser::new(StreamFormat::GeminiSse);
+        let event = r#"data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"final"}]}}]}"#;
+        assert!(parser.push(event.as_bytes()).is_empty());
+        assert_eq!(
+            parser.finish(),
+            vec![StreamDelta::Token("final".into()), StreamDelta::Done]
+        );
+    }
+
+    #[test]
     fn gemini_sse_and_utf8_split_work_cleanly() {
         let mut p = StreamParser::new(StreamFormat::GeminiSse);
-        let full = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"🌿 DocuSage\"}]}}]}\n\n";
+        let full =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"🌿 DocuSage\"}]}}]}\n\n";
         let bytes = full.as_bytes();
         // Split right inside the 4-byte emoji UTF-8 sequence.
         let split_at = full.find('🌿').unwrap() + 2;

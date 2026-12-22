@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
-  AiProviderConfig,
+  IndexAction, IndexProgress, DocumentComparison, Evidence, ChatPlan, NetworkMode, AiProviderConfig,
   AiProviderConfigInput,
   AssistantSettings,
   AssistantStatus,
@@ -49,7 +49,7 @@ export const RAG_CONFIG_DEFAULTS: RagConfig = {
   tokenBudget: 4000,
   forceRagAlways: false,
   embedding: {
-    backend: 'auto',
+    backend: 'none',
     model: '',
     baseUrl: null,
     providerId: null,
@@ -121,38 +121,20 @@ function mockDelay(ms = 400): Promise<void> {
 
 export async function chatSend(req: ChatSendRequest): Promise<ChatSendResponse> {
   if (!isTauri()) {
-    await mockDelay(500);
-    const hasDocs = req.attachedPaths.length > 0;
-    const telemetry: ContextTelemetry = {
-      requestId: req.requestId,
-      mode: hasDocs ? 'fts5Offline' : 'none',
-      estimatedTokens: hasDocs ? 420 : 0,
-      totalChars: hasDocs ? 1680 : 0,
-      documentCount: req.attachedPaths.length,
-      citations: hasDocs
-        ? req.attachedPaths.map((p, idx) => ({
-            documentName: p.split(/[\\/]/).pop() ?? p,
-            sourcePath: p,
-            chunkIndex: idx,
-            score: 0.92,
-            snippet: 'Preview excerpt retrieved from your attached document via SQLite FTS5 + RRF.',
-            matchSource: 'keyword' as const,
-          }))
-        : [],
-    };
-    return {
-      reply: hasDocs
-        ? `**Smart Context (${telemetry.mode})**: Preview answer grounded in ${req.attachedPaths.length} attached document(s) for: _"${req.prompt}"_.`
-        : `**DocuSage Preview**: Streaming response for _"${req.prompt}"_. Launch the desktop app to run real offline or cloud inference.`,
-      stopped: false,
-      telemetry,
-    };
+    if (req.providerId && req.providerId !== 'local') throw Error('Remote review required');
+    const {telemetry} = previewContext(req);
+    await previewWait(req.requestId, 500);
+    return previewResponse(telemetry, 'local');
   }
   return invoke<ChatSendResponse>('chat_send', { req });
 }
 
 export async function stopChat(requestId: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    previewRequests.get(requestId)?.();
+    for (const [id, review] of mockReviews) if (review.req.requestId === requestId) mockReviews.delete(id);
+    return;
+  }
   await invoke<void>('stop_chat', { requestId });
 }
 
@@ -163,29 +145,71 @@ export async function getAllowedExtensions(): Promise<string[]> {
   return invoke<string[]>('get_allowed_extensions');
 }
 
-export async function ingestDocument(filePath: string): Promise<IngestResult> {
-  if (!isTauri()) {
-    await mockDelay(450);
+const previewJobs = new Map<string, {paused:boolean, cancelled:boolean}>();
+
+export async function controlIndexJob(filePath:string, action:IndexAction): Promise<void> {
+  if (isTauri()) return invoke('control_index_job', {filePath, action});
+  const job = previewJobs.get(filePath);
+  if (!job) throw Error('Job finished');
+  if (action === 'cancel') job.cancelled = true;
+  else job.paused = action === 'pause';
+}
+
+export async function ingestDocument(filePath: string, onProgress?: (event:IndexProgress) => void): Promise<IngestResult> {
+  if (isTauri()) {
+    const unsubscribe = onProgress && await (await import('@tauri-apps/api/event')).listen<IndexProgress>('index-progress', ({payload}) => {
+      if (payload.filePath === filePath) onProgress(payload);
+    });
+    try { return await invoke<IngestResult>('ingest_document', {filePath}); }
+    finally { unsubscribe?.(); }
+  }
+  if (previewJobs.has(filePath)) throw Error('Already indexing this document');
+  const job = {paused:false, cancelled:false};
+  previewJobs.set(filePath, job);
+  try {
+    const total = /\.pdf$/i.test(filePath) ? 3 : 1;
+    for (let page=1;page<=total;page++) {
+      onProgress?.({filePath,stage:'extracting',page,total});
+      do { await mockDelay(450/total); } while (job.paused && !job.cancelled);
+      if (job.cancelled) throw Error('Cancelled');
+    }
+    onProgress?.({filePath,stage:'publishing',page:0,total:1});
     const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+    const id = previewDocs.get(filePath)?.id ?? crypto.randomUUID();
+    const revisionId = crypto.randomUUID();
+    mockReviews.clear();
+    const text = fileName + ' — Cancellation requires ' + (previewDocs.size % 2 ? '60' : '30') + ' days of notice. The service fee is due in January.';
+    const partialPages = /scan/i.test(fileName) ? [2] : [];
+    previewDocs.set(filePath, {id, revisionId, name:fileName, path:filePath, chunkCount:1,
+      charCount:text.length, partialPages, updatedAt:Math.floor(Date.now()/1000), embeddingModel:null, hasEmbeddings:false});
+    previewHits.set(id, {id:revisionId, documentId:id, revisionId, documentName:fileName,
+      blockId:revisionId, text, startByte:0, endByte:new TextEncoder().encode(text).length, method:'keyword',
+      ...(/\.pdf$/i.test(fileName) ? {page:1} : {lineRange:[1,1] as [number,number]})});
     return {
-      fileName,
-      chunkCount: 14,
-      charCount: 8400,
+      fileName, id, revisionId, partialPages,
+      chunkCount: 1,
+      charCount: text.length,
       sourcePath: filePath,
       hasEmbeddings: false,
       embeddingModel: null,
     };
-  }
-  return invoke<IngestResult>('ingest_document', { filePath: String(filePath) });
+  } finally { previewJobs.delete(filePath); }
 }
 
 export async function deleteDocument(filePath: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    const active = previewJobs.get(filePath);
+    if (active) active.cancelled=true;
+    previewHits.delete(previewDocs.get(filePath)?.id ?? '');
+    previewDocs.delete(filePath);
+    mockReviews.clear();
+    return;
+  }
   await invoke<void>('delete_document', { filePath });
 }
 
 export async function listIndexedDocuments(): Promise<IndexedDocument[]> {
-  if (!isTauri()) return [];
+  if (!isTauri()) return [...previewDocs.values()];
   return invoke<IndexedDocument[]>('list_indexed_documents');
 }
 
@@ -221,6 +245,8 @@ export async function downloadModel(
   expectedSha256?: string,
 ): Promise<string> {
   if (!isTauri()) {
+    if (mockMode === 'strictOffline') throw Error('Strict offline');
+    if (!expectedSha256) throw Error('No reviewed checksum');
     await mockDelay(700);
     return `/mock/models/${filename}`;
   }
@@ -317,13 +343,21 @@ export async function testLocalModel(): Promise<LocalModelTestResult> {
 
 // ── RAG & Context Config ────────────────────────────────────────────────────
 
+export async function localMetrics(): Promise<Record<string,{count:number; medianUs:number; p95Us:number}>> {
+  return isTauri() ? invoke('local_metrics') : {};
+}
+
+export async function legacyEmbeddingMode(): Promise<RagConfig['embedding']['backend'] | null> {
+  return isTauri() ? invoke('legacy_embedding_mode') : null;
+}
+
 export async function getRagConfig(): Promise<RagConfig> {
   if (!isTauri()) return { ...RAG_CONFIG_DEFAULTS, embedding: { ...RAG_CONFIG_DEFAULTS.embedding } };
   return invoke<RagConfig>('get_rag_config');
 }
 
 export async function saveRagConfig(config: RagConfig): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) { mockReviews.clear(); return; }
   await invoke<void>('save_rag_config', { config });
 }
 
@@ -397,6 +431,7 @@ export async function setAssistantWindowMode(windowMode: AssistantWindowMode): P
 }
 
 export async function checkForUpdates(): Promise<string> {
+  if (!isTauri() && mockMode === 'strictOffline') throw Error('Strict offline');
   if (!isTauri()) return 'Updates are checked against GitHub Releases on desktop.';
   return invoke<string>('check_for_updates');
 }
@@ -406,7 +441,7 @@ export async function checkForUpdates(): Promise<string> {
 export async function listAiProviderConfigs(): Promise<ProviderList> {
   if (!isTauri()) {
     return {
-      activeProviderId: 'local',
+      activeProviderId: mockProvider,
       secureStorageAvailable: true,
       providers: [
         {
@@ -423,6 +458,7 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
           apiKeySet: false,
           options: {},
         },
+        ...mockProviders.values(),
       ],
     };
   }
@@ -431,31 +467,45 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
 
 export async function saveAiProviderConfig(input: AiProviderConfigInput): Promise<AiProviderConfig> {
   if (!isTauri()) {
-    return {
-      ...input,
+    const {apiKey, deleteApiKey, ...profile} = input;
+    const saved = {
+      ...profile,
       id: input.id ?? `provider-${Date.now()}`,
-      apiKeySet: !!input.apiKey && !input.deleteApiKey,
+      apiKeySet: !!apiKey && !deleteApiKey,
       baseUrl: input.baseUrl ?? null,
       model: input.model ?? null,
       organization: input.organization ?? null,
       project: input.project ?? null,
     };
+    mockProviders.set(saved.id, saved);
+    mockReviews.clear();
+    return saved;
   }
   return invoke<AiProviderConfig>('save_ai_provider_config', { input });
 }
 
 export async function deleteAiProviderConfig(providerId: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    mockProviders.delete(providerId);
+    if (mockProvider === providerId) mockProvider = 'local';
+    mockReviews.clear();
+    return;
+  }
   await invoke<void>('delete_ai_provider_config', { providerId });
 }
 
 export async function setActiveAiProvider(providerId: string): Promise<string> {
-  if (!isTauri()) return providerId;
+  if (!isTauri()) {
+    mockReviews.clear();
+    mockProvider = providerId;
+    return providerId;
+  }
   return invoke<string>('set_active_ai_provider', { providerId });
 }
 
 export async function testAiProviderConnection(providerId: string): Promise<ProviderTestResult> {
   if (!isTauri()) {
+    if (mockMode === 'strictOffline' && providerId !== 'local') throw Error('Strict offline');
     await mockDelay(350);
     return {
       ok: true,
@@ -475,11 +525,223 @@ export async function testAiProviderConnection(providerId: string): Promise<Prov
 
 /** Open an http(s) URL in the user's default browser (or a new tab in preview). */
 export async function openExternalUrl(url: string): Promise<void> {
-  if (!/^https?:\/\//i.test(url)) throw new Error('Only http(s) links can be opened');
+  if (!isTauri() && mockMode === "strictOffline") throw Error("Strict offline");
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw Error('HTTPS required');
   if (isTauri()) {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
+    await invoke('open_external', { url });
     return;
   }
-  window.open(url, '_blank', 'noopener,noreferrer');
+  // Preview must never navigate to a real destination.
+}
+
+const mockProviders = new Map<string,AiProviderConfig>();
+let mockProvider = 'local';
+let mockMode: NetworkMode = 'localContent';
+const mockReviews = new Map<string, { plan: ChatPlan; req: ChatSendRequest }>();
+const previewRequests = new Map<string, () => void>();
+async function previewWait(id: string, ms: number) {
+  if (previewRequests.has(id)) throw Error('Duplicate request');
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      previewRequests.set(id, () => { clearTimeout(timer); reject(Error('Cancelled')); });
+    });
+  } finally { previewRequests.delete(id); }
+}
+function previewContext(req: ChatSendRequest): Pick<ChatPlan,'telemetry'|'systemPrompt'> {
+  const citations = req.attachedPaths.map((sourcePath, i) => {
+    const doc = previewDocs.get(sourcePath);
+    const evidence = doc && previewHits.get(doc.id);
+    if (!evidence) throw Error('SourceUnavailable: import the document again');
+    return {sourcePath, documentName:evidence.documentName, evidence:structuredClone(evidence),
+      alias:'E'+(i+1), cited:false, score:1, matchSource:'keyword' as const, chunkIndex:0, snippet:evidence.text};
+  });
+  const partial = req.attachedPaths.some(path => previewDocs.get(path)?.partialPages?.length);
+  const terms = req.prompt.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  const supplied = partial ? citations.filter(c => terms.some(t => c.evidence.text.toLowerCase().includes(t))) : citations;
+  if (citations.length && !supplied.length) throw Error('NoEvidence: try broader keywords');
+  const systemPrompt = supplied.length ? 'Simulated untrusted passages\n' +
+    supplied.map(c => '[' + c.alias + '] ' + JSON.stringify({document:c.documentName,passage:c.evidence.text})).join('\n') :
+    'You are a helpful assistant.';
+  return {systemPrompt, telemetry:{requestId:req.requestId, citations:supplied, documentCount:citations.length,
+    invalidAliases:[], routingReason:partial ? 'Partial page coverage' : citations.length ? 'Complete extracted text' : 'General chat',
+    scope:citations.map(c=>({documentId:c.evidence.documentId,revisionId:c.evidence.revisionId,chunkCount:1,
+      partialPages:previewDocs.get(c.sourcePath)?.partialPages ?? [],fullText:supplied.includes(c)})),
+    mode:partial ? 'fts5Offline' : citations.length ? 'full' : 'none',
+    estimatedTokens:Math.ceil(systemPrompt.length/4), totalChars:supplied.reduce((n,c)=>n+c.evidence.text.length,0)}};
+}
+function previewResponse(telemetry:ContextTelemetry, model:string):ChatSendResponse {
+  const first = telemetry.citations[0];
+  if (first) first.cited = true;
+  return {reply:'Simulated reply from ' + model + (first ? ' [' + first.alias + ']' : ''), stopped:false, telemetry};
+}
+export async function getNetworkMode(): Promise<NetworkMode> {
+  return isTauri() ? invoke('get_network_mode') : mockMode;
+}
+export async function setNetworkMode(mode: NetworkMode): Promise<void> {
+  if (isTauri()) return invoke('set_network_mode', { mode });
+  mockMode = mode;
+  if (mode === 'strictOffline') {
+    mockReviews.clear();
+    for (const cancel of previewRequests.values()) cancel();
+  }
+}
+export async function prepareChat(req: ChatSendRequest): Promise<ChatPlan> {
+  if (isTauri()) return invoke('prepare_chat', { req });
+  if (mockMode === 'strictOffline') throw Error('Strict offline');
+  const provider = mockProviders.get(req.providerId ?? mockProvider);
+  if (!provider?.enabled || provider.provider === 'local') throw Error('Unknown or disabled provider');
+  const model = req.modelOverride || provider.model;
+  if (!model) throw Error('Choose a model');
+  const url = new URL(provider.baseUrl || 'https://preview.invalid/v1');
+  if (url.username || url.password || url.search || url.hash ||
+      (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)))) {
+    throw Error('Invalid provider URL');
+  }
+  const suffix = provider.provider === 'anthropic' ? '/messages' :
+    provider.provider === 'googleGemini' ? '/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse' :
+    provider.provider.startsWith('ollama') ? '/api/chat' : '/chat/completions';
+  const plan: ChatPlan = {
+    planId: crypto.randomUUID(), requestId: req.requestId, destination: url.href.replace(/\/$/, '') + suffix,
+    model, prompt: req.prompt, history: structuredClone(req.history), expiresAt: Date.now() + 60000,
+    ...previewContext(req),
+  };
+  for (const [key, review] of mockReviews) {
+    if (review.req.requestId === req.requestId || review.plan.expiresAt <= Date.now()) mockReviews.delete(key);
+  }
+  if (mockReviews.size >= 16) throw Error('Too many pending reviews');
+  mockReviews.set(plan.planId, structuredClone({ plan, req }));
+  return plan;
+}
+export async function confirmChat(planId: string, approveFull = false): Promise<ChatSendResponse> {
+  if (isTauri()) return invoke('confirm_chat', { planId, approveFull });
+  const pending = mockReviews.get(planId);
+  mockReviews.delete(planId);
+  if (!pending || pending.plan.expiresAt <= Date.now() ||
+      (!approveFull && (pending.plan.telemetry.mode === 'full' || pending.plan.telemetry.scope?.some(d=>d.fullText))))
+    throw Error('Review required');
+  await previewWait(pending.req.requestId, 100);
+  return previewResponse(pending.plan.telemetry, pending.plan.model);
+}
+
+const previewDocs = new Map<string, IndexedDocument>();
+const previewHits = new Map<string, Evidence>();
+export async function searchPassages(scope: string[], query: string, limit: number, requestId: string): Promise<Evidence[]> {
+  if (!scope.length) throw Error('Select at least one document');
+  if (isTauri()) return invoke('search_passages', {scope, query, limit, requestId});
+  await previewWait(requestId, 100);
+  const terms = query.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  return scope.map(id => {
+    const hit = previewHits.get(id);
+    if (!hit) throw Error('SourceUnavailable');
+    return hit;
+  }).filter(hit => terms.some(t => hit.text.toLowerCase().includes(t))).slice(0, limit);
+}
+export async function readEvidence(id: string): Promise<Evidence> {
+  if (isTauri()) return invoke('read_evidence', {id});
+  const hit = Array.from(previewHits.values()).find(h => h.id === id);
+  if (!hit) throw Error('SourceUnavailable');
+  return structuredClone(hit);
+}
+
+export async function readEvidenceContext(id:string,snapshot=false):Promise<import('../types').ReadingWindow> {
+  if (isTauri()) return invoke('read_evidence_context',{id,snapshot});
+  const focus=await readEvidence(id);
+  const doc=[...previewDocs.values()].find(d=>d.id===focus.documentId && d.revisionId===focus.revisionId);
+  if (!doc) throw Error('SourceUnavailable');
+  return {focus,before:null,after:null,snapshot,updatedAt:doc.updatedAt};
+}
+
+export async function compareDocuments(leftId:string, rightId:string, question:string, requestId:string=crypto.randomUUID()): Promise<DocumentComparison> {
+  if (leftId === rightId || !question.trim()) throw Error('Choose two different documents and a question');
+  if (isTauri()) return invoke('compare_documents', {leftId,rightId,question,requestId});
+  const a = previewHits.get(leftId);
+  const b = previewHits.get(rightId);
+  if (!a || !b) throw Error('SourceUnavailable');
+  await previewWait(requestId,100);
+  if (previewHits.get(leftId) !== a || previewHits.get(rightId) !== b) throw Error('SourceUnavailable: revision changed');
+  const terms = question.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  const hits = (hit:Evidence) => terms.some(t=>hit.text.toLowerCase().includes(t)) ? [structuredClone(hit)] : [];
+  const left=hits(a), right=hits(b);
+  const partial = (id:string) => [...previewDocs.values()].find(d=>d.id===id)?.partialPages ?? [];
+  return {left,right,question,leftDocumentId:leftId,rightDocumentId:rightId,
+    leftPartialPages:partial(leftId),rightPartialPages:partial(rightId),
+    rows:left.length || right.length ? [{leftId:left[0]?.id ?? null,rightId:right[0]?.id ?? null}] : [],
+    leftRevision:a.revisionId, rightRevision:b.revisionId,leftName:a.documentName,rightName:b.documentName};
+}
+
+export function comparisonMarkdown(data:DocumentComparison, includeQuotes=false): string {
+  const escape = (s:string) => s.replace(/[&<>|\[\]\\`*_!]/g,c=>'&#'+c.charCodeAt(0)+';').replace(/[\r\n]+/g,' ');
+  const rows = data.rows?.length ? data.rows : Array.from({length:Math.max(1,data.left.length,data.right.length)},(_,i)=>({
+    leftId:data.left[i]?.id ?? null,rightId:data.right[i]?.id ?? null,
+  }));
+  function cell(side:'left'|'right', id:string|null) {
+    const hits = data[side];
+    if (!id) return hits.length ? 'No paired passage' : 'Not found in searched passages';
+    const hit = hits.find(h=>h.id===id);
+    const revision = side==='left' ? data.leftRevision : data.rightRevision;
+    const documentId = side==='left' ? data.leftDocumentId : data.rightDocumentId;
+    if (!hit || (revision && hit.revisionId!==revision) || (documentId && hit.documentId!==documentId))
+      throw Error('Comparison source does not match the pinned revision');
+    const location = hit.page ? 'page '+hit.page : 'lines '+(hit.lineRange?.join('-') ?? 'unknown');
+    return escape(hit.documentName)+' ('+location+', '+escape(hit.revisionId)+')'+(includeQuotes ? ' “'+escape(hit.text)+'”' : '');
+  }
+  const heading = (name:string, revision?:string, partial?:number[]) => escape(name) +
+    (revision ? ' ('+escape(revision)+')' : '') + (partial?.length ? ' · Check pages '+partial.join(', ') : '');
+  return ['### '+escape(data.question),'','| '+heading(data.leftName ?? 'Left',data.leftRevision,data.leftPartialPages)+
+    ' | '+heading(data.rightName ?? 'Right',data.rightRevision,data.rightPartialPages)+' |','| --- | --- |',
+    ...rows.map(row=>'| '+cell('left',row.leftId)+' | '+cell('right',row.rightId)+' |')].join('\n');
+}
+
+import type { PersistedV2State } from './migration';
+export type WorkspacePatch = {
+  metadata: Omit<PersistedV2State, 'chats'>;
+  chats: PersistedV2State['chats'];
+  orderedIds: string[];
+};
+export type HistoryHit = {chatId:string; branchId:string; position:number; text:string};
+let mockCheckpoint: PersistedV2State | null = null;
+export type WorkspaceHealth = {
+  documents:number; legacyDocuments:number; chats:number; messages:number; legacyStorePresent:boolean;
+};
+export async function workspaceHealth(rebuild=false):Promise<WorkspaceHealth> {
+  if (isTauri()) return invoke('workspace_health',{rebuild});
+  const chats = mockCheckpoint?.chats ?? [];
+  return {documents:previewDocs.size, legacyDocuments:0, chats:chats.length, legacyStorePresent:false,
+    messages:chats.reduce((n,c)=>n+c.branches.reduce((sum,b)=>sum+b.messages.length,0),0)};
+}
+export async function historyPage(chatId:string,branchId:string,before?:number):Promise<HistoryHit[]> {
+  if (before !== undefined && (!Number.isSafeInteger(before) || before < 0)) throw Error('Invalid cursor');
+  if (isTauri()) return invoke('history_page',{chatId,branchId,before:before ?? null});
+  const messages = mockCheckpoint?.chats.find(c=>c.id===chatId)?.branches.find(b=>b.id===branchId)?.messages ?? [];
+  const end = Math.min(before ?? messages.length, messages.length);
+  const start = Math.max(0,end-50);
+  return messages.slice(start,end).map((m,i)=>({chatId,branchId,position:start+i,text:m.text}));
+}
+export async function checkpointChats(patch:WorkspacePatch):Promise<void> {
+  const ids = new Set(patch.orderedIds);
+  if (!ids.has(patch.metadata.activeChatId) || ids.size !== patch.orderedIds.length ||
+      new Set(patch.chats.map(c=>c.id)).size !== patch.chats.length ||
+      patch.chats.some(c=>!ids.has(c.id) || !c.branches.some(b=>b.id===c.activeBranchId) ||
+        new Set(c.branches.map(b=>b.id)).size !== c.branches.length ||
+        c.branches.some(b=>new Set(b.messages.map(m=>m.id)).size !== b.messages.length))) throw Error('Invalid checkpoint');
+  if (isTauri()) return invoke('checkpoint_chats',{patch});
+  const records = new Map([...(mockCheckpoint?.chats ?? []), ...patch.chats].map(c => [c.id,c]));
+  const chats = patch.orderedIds.map(id => {
+    const chat = records.get(id);
+    if (!chat) throw Error('Incomplete snapshot');
+    return chat;
+  });
+  mockCheckpoint = structuredClone({...patch.metadata,chats});
+}
+export async function recoverChats():Promise<PersistedV2State|null> {
+  return isTauri() ? invoke('recover_chats') : structuredClone(mockCheckpoint);
+}
+export async function searchHistory(query:string,offset=0):Promise<HistoryHit[]> {
+  if (!query.trim()) return [];
+  if (isTauri()) return invoke('search_history',{query,offset});
+  return (mockCheckpoint?.chats ?? []).flatMap(c => c.branches.flatMap(b => b.messages.flatMap((m,position) =>
+    m.text.toLowerCase().includes(query.toLowerCase()) ? [{chatId:c.id,branchId:b.id,position,text:m.text}] : []
+  ))).slice(offset,offset+50);
 }

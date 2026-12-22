@@ -37,6 +37,9 @@ jobs:
           npm run check
           npm test
 
+      - name: Verify privacy claims before publishing
+        run: node .github/scripts/check-privacy.mjs
+
       - name: Build website
         working-directory: DocuSage
         run: npm run build

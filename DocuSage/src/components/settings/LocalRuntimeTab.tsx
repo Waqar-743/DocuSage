@@ -207,13 +207,13 @@ export const LocalRuntimeTab: React.FC = () => {
         <div className={`rounded-xl border p-4 space-y-3.5 ${theme.surfaceBg} ${theme.border}`}>
           <div className="flex items-start justify-between gap-3 flex-wrap">
             <div className="min-w-0">
-              <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.accentText}`}>
+              <div className={`text-xs font-medium ${theme.accentText}`}>
                 {selectedModel.company}
               </div>
               <h3 className="text-base font-bold mt-0.5">{selectedModel.name}</h3>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-md border ${theme.accentSoft}`}>
+              <span className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${theme.accentSoft}`}>
                 {selectedModel.tag}
               </span>
               <span className={`text-[10.5px] font-mono px-2 py-0.5 rounded-md ${theme.badgeBg}`}>
@@ -291,15 +291,15 @@ export const LocalRuntimeTab: React.FC = () => {
             <div className={`rounded-xl border p-3.5 space-y-2.5 ${theme.subtleBg} ${theme.border}`}>
               <div className="flex items-end justify-between gap-3">
                 <div>
-                  <div className={`text-[10px] uppercase tracking-wider font-semibold ${theme.textMuted}`}>
-                    {isVerifying ? 'Stage' : 'Download Speed'}
+                  <div className={`text-xs font-medium ${theme.textMuted}`}>
+                    {isVerifying ? 'Step' : 'Speed'}
                   </div>
                   <div className={`text-sm font-mono font-bold ${theme.accentText}`}>
-                    {isVerifying ? 'Verifying SHA-256…' : formatSpeed(speedBps)}
+                    {isVerifying ? 'Checking the file' : formatSpeed(speedBps)}
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className={`text-[10px] uppercase tracking-wider font-semibold ${theme.textMuted}`}>
+                  <div className={`text-xs font-medium ${theme.textMuted}`}>
                     Remaining
                   </div>
                   <div className="text-sm font-mono font-bold">
@@ -330,7 +330,7 @@ export const LocalRuntimeTab: React.FC = () => {
                 <span className="font-mono truncate">{selectedModel.filename}</span>
                 <span className="inline-flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  {selectedModel.sha256 ? 'SHA-256 verified transfer' : 'GGUF integrity check'}
+                  {selectedModel.sha256 ? 'Checked against a known fingerprint' : 'File checked after download'}
                 </span>
               </div>
 
@@ -411,7 +411,7 @@ export const LocalRuntimeTab: React.FC = () => {
               <div className={`text-[10.5px] text-center ${theme.textMuted}`}>
                 {selectedModel.sha256
                   ? `Downloaded once (${selectedModel.size}), verified with SHA-256, then runs 100% offline in an isolated local worker.`
-                  : `Downloaded once (${selectedModel.size}), verified as valid GGUF, then runs 100% offline in an isolated local worker.`}
+                  : `A one-time ${selectedModel.size} download. After that it runs fully offline.`}
               </div>
             </div>
           )}
@@ -419,8 +419,8 @@ export const LocalRuntimeTab: React.FC = () => {
 
         {/* 2-Column Specifications Bento Grid (Neurix ModelDetailPage style) */}
         <div className="space-y-2">
-          <h4 className={`text-[10.5px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
-            Model Specifications
+          <h4 className={`text-xs font-medium ${theme.textMuted}`}>
+            Details
           </h4>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div className={`rounded-lg border p-2.5 ${theme.surfaceBg} ${theme.border}`}>
@@ -462,7 +462,7 @@ export const LocalRuntimeTab: React.FC = () => {
               <div className="font-semibold mt-0.5">{releaseLabel(selectedModel.released)}</div>
             </div>
             <div className={`rounded-lg border p-2.5 sm:col-span-2 ${theme.surfaceBg} ${theme.border}`}>
-              <div className={`text-[10.5px] ${theme.textMuted}`}>GGUF File &amp; Integrity</div>
+              <div className={`text-[10.5px] ${theme.textMuted}`}>File</div>
               <div className="font-mono text-[11px] font-medium mt-0.5 break-all">
                 {selectedModel.hfRepo}/{selectedModel.filename}
               </div>
@@ -488,11 +488,11 @@ export const LocalRuntimeTab: React.FC = () => {
             <div className="flex items-center gap-2">
               <Cpu className={`w-4 h-4 ${theme.accentText}`} />
               <h3 className="text-sm font-semibold">
-                Built-in Offline Engine (Isolated llama.cpp Worker)
+                Offline engine
               </h3>
             </div>
             <p className={`mt-0.5 ${theme.textMuted}`}>
-              Runs GGUF models in a crash-isolated local worker process—no external downloads, no port setup, and a native engine fault can never close DocuSage.
+              Runs the model you choose on this computer, in its own process, so a model crash never closes DocuSage.
             </p>
           </div>
           {(() => {
@@ -557,11 +557,11 @@ export const LocalRuntimeTab: React.FC = () => {
             </div>
           </div>
           <div className={`rounded-lg p-2.5 border ${theme.subtleBg} ${theme.border}`}>
-            <div className={theme.textMuted}>Context / Search</div>
+            <div className={theme.textMuted}>Memory per chat</div>
             <div className="font-mono mt-0.5 font-medium truncate">
               {runtimeStatus.contextLength
-                ? `${runtimeStatus.contextLength.toLocaleString()} tok · FTS5`
-                : 'FTS5 Offline'}
+                ? `${runtimeStatus.contextLength.toLocaleString()} tokens`
+                : 'Not loaded'}
             </div>
           </div>
         </div>
@@ -639,7 +639,7 @@ export const LocalRuntimeTab: React.FC = () => {
         <div className="flex items-center justify-between">
           <h4 className="font-semibold text-[13px] flex items-center gap-1.5">
             <HardDrive className={`w-4 h-4 ${theme.accentText}`} />
-            <span>My Downloaded Models ({downloadedModels.length})</span>
+            <span>Downloaded ({downloadedModels.length})</span>
           </h4>
           <span className={`text-[10.5px] ${theme.textMuted}`}>Managed automatically</span>
         </div>
@@ -748,7 +748,7 @@ export const LocalRuntimeTab: React.FC = () => {
         !downloadedByName.has(recommendedPick.filename.toLowerCase()) && (
           <div className={`rounded-xl border-2 p-3.5 space-y-2.5 ${theme.surfaceBg} ${theme.accentBorder}`}>
             <div className="flex items-center justify-between gap-2">
-              <span className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider ${theme.accentText}`}>
+              <span className={`inline-flex items-center gap-1 text-xs font-medium ${theme.accentText}`}>
                 <Sparkles className="w-3 h-3" />
                 Recommended for your device{ramGb ? ` (${ramGb} GB RAM)` : ''}
               </span>
@@ -804,9 +804,9 @@ export const LocalRuntimeTab: React.FC = () => {
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="font-semibold text-[13px]">Offline Models Store</h4>
+            <h4 className="font-semibold text-[13px]">Get a model</h4>
             <p className={`text-[11px] ${theme.textMuted}`}>
-              Click any model to inspect full specifications, RAM fit, quantization, and download progress.
+              Smaller models are faster; larger ones give better answers. Pick one to see whether it fits this computer.
             </p>
           </div>
           <div className="relative w-full sm:w-56">

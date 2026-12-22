@@ -727,6 +727,16 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     setup_tray(app)?;
+    let handle=app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let runtime=&handle.state::<crate::AppState>().local_runtime;
+            if runtime.loaded_model_name().is_some() {
+                runtime.evict_idle(read_settings(&handle).keep_model_loaded).await;
+            }
+        }
+    });
 
     let pending_show = app
         .try_state::<AssistantRuntime>()
@@ -942,9 +952,11 @@ pub fn cycle_assistant_window_mode(app: AppHandle) -> Result<AssistantWindowMode
 }
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<String, String> {
+pub async fn check_for_updates(state: tauri::State<'_,crate::state::AppState>) -> Result<String, String> {
+    state.online()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("DocuSage update check")
         .build()
         .map_err(|e| e.to_string())?;

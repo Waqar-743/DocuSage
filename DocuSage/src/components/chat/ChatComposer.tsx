@@ -1,11 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
-import { ArrowUp, ClipboardPaste, FileText, Loader2, Paperclip, X } from 'lucide-react';
+import { ArrowUp, ClipboardPaste, Cloud, FileText, Laptop, Loader2, Paperclip, X } from 'lucide-react';
 import * as api from '../../lib/api';
-import { THEMES } from '../../lib/themes';
+import { useAnswerRoute } from '../../hooks/useAnswerRoute';
+import { useAttachFiles } from '../../hooks/useAttachFiles';
 import { useChatStore } from '../../stores/useChatStore';
 import { useDocumentStore } from '../../stores/useDocumentStore';
 import { useUiStore } from '../../stores/useUiStore';
+import { useTheme } from '../common/ui';
 import { StopButton } from './StopButton';
 
 type Props = {
@@ -14,7 +15,9 @@ type Props = {
 };
 
 export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0 }) => {
-  const theme = useUiStore((s) => THEMES[s.theme]);
+  const theme = useTheme();
+  const route = useAnswerRoute();
+  const handleAttachFile = useAttachFiles();
   const pushToast = useUiStore((s) => s.pushToast);
 
   const activeChat = useChatStore((s) => s.getActiveChat());
@@ -23,12 +26,9 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
   const sendMessage = useChatStore((s) => s.sendMessage);
   const stopActiveChatStream = useChatStore((s) => s.stopActiveChatStream);
   const isStreaming = useChatStore((s) => s.isChatStreaming(activeChat.id));
-  const attachDocToChat = useChatStore((s) => s.attachDocToChat);
   const detachDocFromChat = useChatStore((s) => s.detachDocFromChat);
   const appendQuoteToActiveDraft = useChatStore((s) => s.appendQuoteToActiveDraft);
 
-  const allowedExtensions = useDocumentStore((s) => s.allowedExtensions);
-  const ingestFile = useDocumentStore((s) => s.ingestFile);
   const ingestingCount = useDocumentStore((s) => Object.keys(s.ingestingPaths).length);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -42,44 +42,17 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
     void sendMessage(draft);
   };
 
-  const handleAttachFile = async () => {
-    await api.setAssistantFocusGuard({ dialogOpen: true });
-    try {
-      const selected = await open({
-        multiple: true,
-        filters: [
-          {
-            name: 'Supported Documents & Code',
-            extensions: allowedExtensions,
-          },
-        ],
-      });
-      if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
-      for (const p of paths) {
-        const doc = await ingestFile(p);
-        if (doc) {
-          attachDocToChat(activeChat.id, doc.path);
-        }
-      }
-    } catch (err) {
-      pushToast('error', `File picker failed: ${String(err)}`);
-    } finally {
-      await api.setAssistantFocusGuard({ dialogOpen: false });
-    }
-  };
-
   const handleClipboardQuote = async () => {
     try {
       const text = await api.readClipboardText();
       if (!text.trim()) {
-        pushToast('info', 'Clipboard is empty.');
+        pushToast('info', 'The clipboard has no text to quote.');
         return;
       }
       appendQuoteToActiveDraft(text);
       inputRef.current?.focus();
     } catch (err) {
-      pushToast('error', `Clipboard read failed: ${String(err)}`);
+      pushToast('error', `Couldn't read the clipboard: ${String(err)}`);
     }
   };
 
@@ -92,16 +65,25 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
   }, [draft, compact]);
 
   const canSend = draft.trim().length > 0;
+  const attachedCount = activeChat.attachedDocPaths.length;
+  const routeText = route.blocked
+    ? 'Offline-only mode is on. Choose an offline model to ask questions.'
+    : route.onDevice
+      ? 'Runs on this computer. Nothing is sent online.'
+      : attachedCount > 0
+        ? `Uses ${route.destination}. You check the question and file text before they are sent.`
+        : `Uses ${route.destination}. You check the question before it is sent.`;
+  const RouteIcon = route.onDevice || route.blocked ? Laptop : Cloud;
 
   return (
     <div className={compact ? 'px-2.5 pb-2.5 pt-1' : 'px-4 sm:px-6 pb-4 pt-2'}>
       <div className={compact ? '' : 'mx-auto w-full max-w-3xl'}>
         <div
-          className={`rounded-2xl border shadow-sm transition-shadow focus-within:shadow-md ${theme.border} ${theme.inputBg} ${
+          className={`ds-focus-within rounded-xl border shadow-sm ${theme.border} ${theme.inputBg} ${
             compact ? 'p-1.5' : 'p-2'
           }`}
         >
-          {/* Attached documents (Smart Context turns on whenever one is attached) */}
+          {/* Files this chat answers from */}
           {activeChat.attachedDocPaths.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 px-1 pt-0.5 pb-1.5">
               {activeChat.attachedDocPaths.map((docPath) => {
@@ -109,16 +91,16 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
                 return (
                   <span
                     key={docPath}
-                    className={`inline-flex items-center gap-1.5 max-w-[220px] pl-2 pr-1 py-1 rounded-lg text-[11.5px] border ${theme.accentSoft}`}
+                    className={`inline-flex items-center gap-1.5 max-w-[220px] pl-2 pr-0.5 h-7 rounded-md text-xs border ${theme.border} ${theme.subtleBg}`}
                     title={docPath}
                   >
-                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                    <FileText className={`w-3.5 h-3.5 shrink-0 ${theme.accentText}`} />
                     <span className="truncate font-medium">{name}</span>
                     <button
                       type="button"
                       onClick={() => detachDocFromChat(activeChat.id, docPath)}
                       aria-label={`Detach ${name}`}
-                      className={`p-0.5 rounded ${theme.hoverBg}`}
+                      className={`p-1 rounded ${theme.textMuted} ${theme.hoverBg}`}
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -141,7 +123,7 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
               }
             }}
             placeholder={
-              activeChat.attachedDocPaths.length > 0 ? 'Ask about your attached documents…' : 'Message DocuSage…'
+              attachedCount > 0 ? `Ask about ${attachedCount === 1 ? 'the attached file' : 'the attached files'}` : 'Ask anything, or attach files first'
             }
             className={`composer-input block w-full resize-none bg-transparent border-0 outline-none focus:outline-none focus:ring-0 leading-relaxed px-2 ${
               compact ? 'text-[13.5px] py-1 min-h-[30px]' : 'text-[14.5px] py-1.5 min-h-[44px]'
@@ -154,19 +136,19 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
                 type="button"
                 onClick={handleAttachFile}
                 disabled={ingestingCount > 0}
-                aria-label="Attach document"
-                title="Attach & index a document (PDF, MD, TXT, code, config…)"
-                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-60 ${theme.hoverBg} ${theme.textMuted}`}
+                aria-label="Attach files"
+                title="Add files to this chat"
+                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-md text-[13px] transition-colors disabled:opacity-60 ${theme.hoverBg} ${theme.textMuted}`}
               >
                 {ingestingCount > 0 ? <Loader2 className="w-4 h-4 animate-spin" /> : <Paperclip className="w-4 h-4" />}
-                {!compact && <span>{ingestingCount > 0 ? 'Indexing…' : 'Attach'}</span>}
+                {!compact && <span>{ingestingCount > 0 ? 'Reading files' : 'Attach'}</span>}
               </button>
               <button
                 type="button"
                 onClick={handleClipboardQuote}
                 aria-label="Quote clipboard"
-                title="Quote clipboard (Ctrl+Shift+V)"
-                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium transition-colors ${theme.hoverBg} ${theme.textMuted}`}
+                title="Paste the clipboard as a quote (Ctrl+Shift+V)"
+                className={`inline-flex items-center gap-1.5 h-8 px-2 rounded-md text-[13px] transition-colors ${theme.hoverBg} ${theme.textMuted}`}
               >
                 <ClipboardPaste className="w-4 h-4" />
                 {!compact && <span>Quote</span>}
@@ -175,8 +157,8 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
 
             <div className="flex items-center gap-2.5">
               {!compact && (
-                <span className={`hidden md:inline text-[11px] ${theme.textMuted} opacity-80`}>
-                  <span className="ds-kbd">Enter</span> send · <span className="ds-kbd">Shift Enter</span> new line
+                <span className={`hidden md:inline text-xs ${theme.textMuted}`}>
+                  <span className="ds-kbd">Shift Enter</span> new line
                 </span>
               )}
               {isStreaming ? (
@@ -188,7 +170,7 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
                   disabled={!canSend}
                   aria-label="Send message"
                   title="Send (Enter)"
-                  className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all disabled:opacity-35 disabled:cursor-not-allowed ${theme.accent}`}
+                  className={`inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${theme.accent}`}
                 >
                   <ArrowUp className="w-4 h-4" strokeWidth={2.5} />
                 </button>
@@ -196,6 +178,15 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
             </div>
           </div>
         </div>
+        <p
+          className={`flex items-center gap-1.5 mt-1.5 px-1 text-[11.5px] ${compact ? 'truncate' : ''} ${
+            route.onDevice && !route.blocked ? theme.textMuted : theme.isDark ? 'text-amber-400' : 'text-amber-700'
+          }`}
+          title={routeText}
+        >
+          <RouteIcon className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{routeText}</span>
+        </p>
       </div>
     </div>
   );

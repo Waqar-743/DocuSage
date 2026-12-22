@@ -1,4 +1,5 @@
 import type { AppearanceTheme, ChatBranch, ChatFolder, ChatMessageItem, ChatSession } from '../types';
+import { checkpointChats } from './api';
 import { isValidTheme } from './themes';
 
 export const V1_STORAGE_KEY = 'docusage:app-state:v1';
@@ -55,12 +56,86 @@ function sanitizeMessages(messages: LegacyMessage[] | ChatMessageItem[] | undefi
       text,
       createdAt: 'createdAt' in m && typeof m.createdAt === 'number' ? m.createdAt : now,
       isStreaming: false,
+      interrupted: wasInterrupted || ("interrupted" in m && Boolean(m.interrupted)),
       isError: Boolean(m.isError) || (wasInterrupted && !m.text?.trim()),
       providerLabel: 'providerLabel' in m ? m.providerLabel : undefined,
       modelLabel: 'modelLabel' in m ? m.modelLabel : undefined,
+      comparison: 'comparison' in m ? m.comparison : undefined,
       telemetry: 'telemetry' in m ? m.telemetry : undefined,
     };
   });
+}
+
+// Copied branch prefixes legitimately share IDs. Only siblings within the same
+// collection must be unique, and references must resolve within the same chat.
+function uniqueIds(items: {id:string}[]) {
+  if (!Array.isArray(items) || items.some(x => typeof x?.id !== 'string' || !x.id.trim()) ||
+      new Set(items.map(x=>x.id)).size !== items.length) throw Error('Invalid or duplicate ID');
+}
+
+export function validateSnapshot(state:PersistedV2State, imported=false) {
+  const timestamp = (n:number) => Number.isSafeInteger(n) && n >= 0;
+  if (state.version !== 2 || !state.chats?.length || !state.drafts || Array.isArray(state.drafts) ||
+      typeof state.drafts !== 'object' || Object.values(state.drafts).some(d=>typeof d!=='string'))
+    throw Error('Invalid workspace');
+  uniqueIds(state.chats);
+  uniqueIds(state.folders);
+  if (!state.chats.some(c=>c.id===state.activeChatId) ||
+      state.folders.some(f=>typeof f.name!=='string' || !timestamp(f.createdAt))) throw Error('Invalid workspace references');
+  for (const c of state.chats) {
+    uniqueIds(c.branches);
+    if (typeof c.name!=='string' || !timestamp(c.createdAt) || !timestamp(c.updatedAt) ||
+        (c.folderId!=null && !state.folders.some(f=>f.id===c.folderId)) ||
+        !c.branches.some(b=>b.id===c.activeBranchId) ||
+        !Array.isArray(c.attachedDocPaths) || c.attachedDocPaths.some(p=>typeof p!=='string' || !p.trim()))
+      throw Error('Invalid chat');
+    const branches=new Map(c.branches.map(b=>[b.id,b]));
+    for (const b of c.branches) {
+      uniqueIds(b.messages);
+      if (typeof b.name!=='string' || !timestamp(b.createdAt) ||
+          b.messages.some(m=>typeof m.text!=='string' || !['bot','user'].includes(m.sender) ||
+            !timestamp(m.createdAt) || [m.providerLabel,m.modelLabel].some(v=>v!=null && typeof v!=='string')))
+        throw Error('Invalid branch');
+      // Earlier desktop versions allowed deleting a parent without unlinking its children.
+      if (!imported && b.parentBranchId && !branches.has(b.parentBranchId)) {
+        b.parentBranchId=null;
+        b.forkedFromMessageId=null;
+      }
+      const seen = new Set([b.id]);
+      let ancestor = b.parentBranchId;
+      while (ancestor !== null) {
+        const parent = branches.get(ancestor);
+        if (!parent || seen.has(ancestor)) throw Error('Invalid branch hierarchy');
+        seen.add(ancestor);
+        ancestor = parent.parentBranchId;
+      }
+      if (b.forkedFromMessageId && (!b.parentBranchId ||
+          !branches.get(b.parentBranchId)?.messages.some(m=>m.id===b.forkedFromMessageId)))
+        throw Error('Invalid branch origin');
+    }
+  }
+}
+
+export function parseBackup(raw:string):PersistedV2State {
+  const state:PersistedV2State=JSON.parse(raw);
+  validateSnapshot(state,true);
+  if (!isValidTheme(state.theme) || !Number.isFinite(state.sidebarWidth) ||
+      typeof state.sidebarCollapsed!=='boolean') throw Error('Invalid preferences');
+  // Only allow the fields needed to reconstruct a conversation. An external
+  // backup cannot establish file authority or supply trusted evidence links.
+  return {
+    version:2, theme:state.theme, appOpacity:clampAppOpacity(state.appOpacity),
+    sidebarWidth:Math.min(420,Math.max(220,state.sidebarWidth)), sidebarCollapsed:state.sidebarCollapsed,
+    folders:state.folders.map(({id,name,createdAt,collapsed})=>({id,name,createdAt,collapsed:!!collapsed})),
+    activeChatId:state.activeChatId, drafts:state.drafts,
+    chats:state.chats.map(({id,name,createdAt,updatedAt,folderId,activeBranchId,branches})=>({
+      id,name,createdAt,updatedAt,folderId,activeBranchId,attachedDocPaths:[],
+      branches:branches.map(({id,name,createdAt,parentBranchId,forkedFromMessageId,messages})=>({
+        id,name,createdAt,parentBranchId,forkedFromMessageId,
+        messages:sanitizeMessages(messages).map(({telemetry:_,comparison:__,...message})=>message),
+      })),
+    })),
+  };
 }
 
 export function createEmptyChat(name = 'New Chat', folderId: string | null = null, attachedDocPaths: string[] = []): ChatSession {
@@ -106,36 +181,14 @@ export function loadOrMigrateState(): PersistedV2State {
 
   try {
     const rawV2 = localStorage.getItem(V2_STORAGE_KEY);
-    if (rawV2) {
-      const parsed = JSON.parse(rawV2) as Partial<PersistedV2State>;
-      const chats = Array.isArray(parsed.chats) && parsed.chats.length > 0
-        ? parsed.chats.map((c) => {
-            const branches = Array.isArray(c.branches) && c.branches.length > 0
-              ? c.branches.map((b) => ({ ...b, messages: sanitizeMessages(b.messages) }))
-              : [{
-                  id: `branch-${c.id}`,
-                  name: 'Main',
-                  parentBranchId: null,
-                  forkedFromMessageId: null,
-                  messages: [],
-                  createdAt: c.createdAt || Date.now(),
-                }];
-            const activeBranchId = branches.some((b) => b.id === c.activeBranchId)
-              ? c.activeBranchId
-              : branches[0].id;
-            return {
-              ...c,
-              folderId: c.folderId ?? null,
-              attachedDocPaths: Array.isArray(c.attachedDocPaths) ? c.attachedDocPaths : [],
-              branches,
-              activeBranchId,
-            };
-          })
-        : [fallbackChat];
-
-      const activeChatId = chats.some((c) => c.id === parsed.activeChatId)
-        ? (parsed.activeChatId as string)
-        : chats[0].id;
+    if (rawV2 !== null) {
+      const parsed = JSON.parse(rawV2) as PersistedV2State;
+      validateSnapshot(parsed);
+      const chats = parsed.chats.map(c => ({
+        ...c, folderId:c.folderId ?? null,
+        branches:c.branches.map(b=>({...b,messages:sanitizeMessages(b.messages)})),
+      }));
+      const activeChatId = parsed.activeChatId;
 
       return {
         version: 2,
@@ -152,8 +205,9 @@ export function loadOrMigrateState(): PersistedV2State {
 
     // Backwards-compatible migration from v1 storage
     const rawV1 = localStorage.getItem(V1_STORAGE_KEY);
-    if (rawV1) {
+    if (rawV1 !== null) {
       const v1 = JSON.parse(rawV1) as LegacyAppState;
+      if (!Array.isArray(v1.generalChats) && !Array.isArray(v1.documents)) throw Error('Invalid legacy data');
       const migratedChats: ChatSession[] = [];
       const now = Date.now();
 
@@ -229,20 +283,58 @@ export function loadOrMigrateState(): PersistedV2State {
         sidebarWidth: 272,
         sidebarCollapsed: Boolean(v1.sidebarCollapsed),
       };
+      validateSnapshot(migrated);
       localStorage.setItem(V2_STORAGE_KEY, JSON.stringify(migrated));
       return migrated;
     }
   } catch {
-    // Fall back cleanly if localStorage is corrupt or unavailable.
+    // Preserve the only copy even when a preference update follows startup.
+    try {
+      const raw = localStorage.getItem(V2_STORAGE_KEY) ?? localStorage.getItem(V1_STORAGE_KEY);
+      if (raw !== null && localStorage.getItem(recoveryKey) === null) localStorage.setItem(recoveryKey,raw);
+      if (raw !== null && localStorage.getItem(recoveryKey) !== raw) blocked = true;
+    } catch { blocked = true; }
   }
 
   return defaults;
 }
 
-export function persistV2State(state: PersistedV2State): void {
+const recoveryKey = 'docusage:unreadable-state';
+let blocked = false;
+export function recoveredState(): string | null { return localStorage.getItem(recoveryKey); }
+
+export function persistV2State(state: PersistedV2State): boolean {
   try {
-    localStorage.setItem(V2_STORAGE_KEY, JSON.stringify(state));
+    if (blocked) throw Error('Export unreadable data before replacing it');
+    const snapshot = JSON.stringify(state, (_key, value) => {
+      if (value?.alias && value?.evidence && !value.cited) {
+        return {...value, snippet: '', evidence: undefined};
+      }
+      return value;
+    });
+    localStorage.setItem(V2_STORAGE_KEY, snapshot);
+    if (localStorage.getItem('docusage:experimental-checkpoints') === 'true' && recoveredState() === null) {
+      void mirror(JSON.parse(snapshot));
+    }
+    return true;
   } catch {
-    // Ignore storage quota errors safely.
+    window.dispatchEvent(new Event('docusage-storage-error'));
+    return false;
   }
+}
+
+// Serialize writes and advance the diff base only after SQLite commits.
+let writes = Promise.resolve();
+let committed = new Map<string,string>();
+export function mirror(state:PersistedV2State):Promise<void> {
+  const next = writes.then(async () => {
+    validateSnapshot(state);
+    const {chats,...metadata} = state;
+    const records = new Map(chats.map(c => [c.id, JSON.stringify(c)]));
+    const changed = chats.filter(c => committed.get(c.id) !== records.get(c.id));
+    await checkpointChats({metadata,chats:changed,orderedIds:[...records.keys()]});
+    committed = records;
+  });
+  writes = next.catch(() => { committed.clear(); window.dispatchEvent(new Event('docusage-storage-error')); });
+  return next;
 }

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::index_jobs::Publication;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,6 +18,8 @@ const RRF_K: f32 = 60.0;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedDocument {
+    pub revision_id: Option<String>,
+    pub partial_pages: Vec<u32>,
     pub id: String,
     pub path: String,
     pub name: String,
@@ -63,8 +66,10 @@ pub struct HybridSearchResult {
     pub used_fts: bool,
 }
 
+#[derive(Clone)]
 pub struct VectorStore {
     db_path: PathBuf,
+    pub(super) cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 fn unix_now() -> i64 {
@@ -140,14 +145,19 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
         "had", "what", "when", "where", "which", "who", "how", "why", "can", "could", "would",
-        "should", "about", "into", "your", "does", "did", "not", "but", "you",
+        "should", "about", "into", "your", "does", "did", "not", "but", "you", "is", "of", "to",
+        "it", "on", "by", "as", "at", "in", "an", "or", "be", "do", "if",
     ];
     let filtered: Vec<String> = tokens
         .iter()
         .filter(|t| !STOP.contains(&t.as_str()))
         .cloned()
         .collect();
-    let chosen = if filtered.is_empty() { tokens } else { filtered };
+    let chosen = if filtered.is_empty() {
+        tokens
+    } else {
+        filtered
+    };
 
     let mut seen = HashSet::new();
     let mut quoted = Vec::new();
@@ -169,20 +179,43 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
 
 impl VectorStore {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            cancel: None,
+        }
+    }
+
+    pub fn cancellable(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = Some(token);
+        self
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    fn open(&self) -> Result<Connection, String> {
+    pub(super) fn open(&self) -> Result<Connection, String> {
+        super::workspace::initialize(&self.db_path)?;
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create vector store directory: {e}"))?;
         }
         let conn = Connection::open(&self.db_path)
             .map_err(|e| format!("Cannot open SQLite vector store: {e}"))?;
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !matches!(version, 0 | 3) {
+            return Err(format!(
+                "Unsupported workspace version {version}. Open it with the matching app."
+            ));
+        }
+        if let Some(token) = self.cancel.clone() {
+            if token.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            conn.progress_handler(2000, Some(move || token.is_cancelled()));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -191,6 +224,10 @@ impl VectorStore {
         )
         .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))?;
         self.ensure_schema(&conn)?;
+        if version == 0 && self.db_path.ends_with("workspace-v3.db") {
+            conn.pragma_update(None, "user_version", 3)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(conn)
     }
 
@@ -221,6 +258,18 @@ impl VectorStore {
                 FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS revisions(
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                revision TEXT NOT NULL,digest TEXT NOT NULL,partial TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS spans(
+                id TEXT PRIMARY KEY,chunk_id INTEGER UNIQUE REFERENCES chunks(id) ON DELETE CASCADE,
+                page INTEGER, first_line INTEGER,last_line INTEGER,start_byte INTEGER);
+            CREATE TABLE IF NOT EXISTS span_vectors(
+                span_id TEXT NOT NULL REFERENCES spans(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL,
+                embedding BLOB NOT NULL CHECK(length(embedding)=1536),
+                PRIMARY KEY(span_id,fingerprint)) WITHOUT ROWID;
+            CREATE UNIQUE INDEX IF NOT EXISTS chunk_position ON chunks(document_id,chunk_index);
             CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_source_path ON chunks(source_path);
             CREATE INDEX IF NOT EXISTS idx_chunks_embedding_model ON chunks(embedding_model);
@@ -263,6 +312,28 @@ impl VectorStore {
         embedding_model: Option<&str>,
         chunks: &[ChunkInput],
     ) -> Result<String, String> {
+        self.replace(
+            source_path,
+            document_name,
+            char_count,
+            embedding_model,
+            chunks,
+            None,
+        )
+    }
+    pub fn publish(&self, path: &str, name: &str, data: &Publication) -> Result<String, String> {
+        let _timer = super::metrics::Timer::start("publish");
+        self.replace(path, name, data.chars, None, &data.chunks, Some(data))
+    }
+    fn replace(
+        &self,
+        source_path: &str,
+        document_name: &str,
+        char_count: usize,
+        embedding_model: Option<&str>,
+        chunks: &[ChunkInput],
+        data: Option<&Publication>,
+    ) -> Result<String, String> {
         let mut conn = self.open()?;
         let now = unix_now();
         let tx = conn
@@ -281,8 +352,11 @@ impl VectorStore {
         let doc_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
         // Clear old chunks (triggers cleanly remove old FTS5 rows).
-        tx.execute("DELETE FROM chunks WHERE document_id = ?1", params![&doc_id])
-            .map_err(|e| format!("Failed to clear old chunks: {e}"))?;
+        tx.execute(
+            "DELETE FROM chunks WHERE document_id = ?1",
+            params![&doc_id],
+        )
+        .map_err(|e| format!("Failed to clear old chunks: {e}"))?;
 
         tx.execute(
             "INSERT INTO documents (id, source_path, document_name, char_count, chunk_count, embedding_model, created_at, updated_at)
@@ -316,7 +390,11 @@ impl VectorStore {
 
             for chunk in chunks {
                 let blob = chunk.embedding.as_deref().map(encode_embedding);
-                let model = if blob.is_some() { embedding_model } else { None };
+                let model = if blob.is_some() {
+                    embedding_model
+                } else {
+                    None
+                };
                 stmt.execute(params![
                     &doc_id,
                     document_name,
@@ -332,6 +410,33 @@ impl VectorStore {
             }
         }
 
+        tx.execute("DELETE FROM revisions WHERE document_id=?1", [&doc_id])
+            .map_err(|e| e.to_string())?;
+        if let Some(data) = data {
+            tx.execute(
+                "INSERT INTO revisions VALUES(?1,?2,?3,?4)",
+                params![
+                    doc_id,
+                    data.revision,
+                    data.digest,
+                    serde_json::to_string(&data.partial).unwrap()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stmt=tx.prepare("INSERT INTO spans SELECT ?1,id,?2,?3,?4,?5 FROM chunks WHERE document_id=?6 AND chunk_index=?7").map_err(|e|e.to_string())?;
+            for (i, span) in data.spans.iter().enumerate() {
+                stmt.execute(params![
+                    format!("{}:{}:{}", doc_id, data.revision, i),
+                    span.page,
+                    span.first,
+                    span.last,
+                    span.start,
+                    doc_id,
+                    i
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
         tx.commit()
             .map_err(|e| format!("Failed to commit document upsert: {e}"))?;
         Ok(doc_id)
@@ -348,7 +453,7 @@ impl VectorStore {
     }
 
     pub fn list_documents(&self) -> Result<Vec<IndexedDocument>, String> {
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(Vec::new());
         }
         let conn = self.open()?;
@@ -356,36 +461,45 @@ impl VectorStore {
             .prepare(
                 "SELECT d.id, d.source_path, d.document_name, d.chunk_count, d.char_count,
                         d.embedding_model, d.updated_at,
-                        EXISTS(SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding IS NOT NULL)
-                 FROM documents d
+                        EXISTS(SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding IS NOT NULL), r.revision,r.partial
+                 FROM documents d LEFT JOIN revisions r ON r.document_id=d.id
                  ORDER BY d.updated_at DESC, d.document_name ASC",
             )
             .map_err(|e| format!("Failed to prepare list_documents: {e}"))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(IndexedDocument {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    name: row.get(2)?,
-                    chunk_count: row.get::<_, i64>(3)?.max(0) as usize,
-                    char_count: row.get::<_, i64>(4)?.max(0) as usize,
-                    embedding_model: row.get(5)?,
-                    updated_at: row.get(6)?,
-                    has_embeddings: row.get::<_, i64>(7)? != 0,
-                })
-            })
+            .query_map([], Self::document_row)
             .map_err(|e| format!("Failed to query indexed documents: {e}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("Failed to decode document row: {e}"))
+    }
 
-        let mut docs = Vec::new();
-        for row in rows {
-            docs.push(row.map_err(|e| format!("Failed to decode document row: {e}"))?);
-        }
-        Ok(docs)
+    pub(super) fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedDocument> {
+        Ok(IndexedDocument {
+            revision_id: row.get(8)?,
+            partial_pages: match row.get::<_, Option<String>>(9)? {
+                Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        9,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+                None => vec![],
+            },
+            id: row.get(0)?,
+            path: row.get(1)?,
+            name: row.get(2)?,
+            chunk_count: row.get::<_, i64>(3)?.max(0) as usize,
+            char_count: row.get::<_, i64>(4)?.max(0) as usize,
+            embedding_model: row.get(5)?,
+            updated_at: row.get(6)?,
+            has_embeddings: row.get::<_, i64>(7)? != 0,
+        })
     }
 
     pub fn has_document(&self, source_path: &str) -> Result<bool, String> {
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(false);
         }
         let conn = self.open()?;
@@ -412,6 +526,7 @@ impl VectorStore {
         top_k: usize,
         token_budget: usize,
     ) -> Result<HybridSearchResult, String> {
+        let _timer = super::metrics::Timer::start("ranking");
         if top_k == 0 {
             return Ok(HybridSearchResult {
                 chunks: Vec::new(),
@@ -419,7 +534,7 @@ impl VectorStore {
                 used_fts: false,
             });
         }
-        if !self.db_path.exists() {
+        if !self.db_path.exists() && !self.db_path.with_file_name("vectors.db").exists() {
             return Ok(HybridSearchResult {
                 chunks: Vec::new(),
                 used_vectors: false,
@@ -427,43 +542,69 @@ impl VectorStore {
             });
         }
 
-        let conn = self.open()?;
-        let fetch_k = (top_k * 4).max(20);
-        let source_filter_set: Option<HashSet<&str>> = source_paths
-            .filter(|s| !s.is_empty())
-            .map(|s| s.iter().map(String::as_str).collect());
-
-        // 1. FTS5 BM25 keyword search (100% offline, zero ML dependency).
-        let mut fts_ranks: Vec<i64> = Vec::new();
-        if let Some(fts_query) = sanitize_fts_query(query) {
-            let sql = "SELECT c.id, c.source_path
-                       FROM chunks_fts f
-                       JOIN chunks c ON c.id = f.rowid
-                       WHERE chunks_fts MATCH ?1
-                       ORDER BY bm25(chunks_fts) ASC
-                       LIMIT ?2";
-            let overfetch = if source_filter_set.is_some() {
-                (fetch_k * 5) as i64
-            } else {
-                fetch_k as i64
-            };
-            if let Ok(mut stmt) = conn.prepare(sql) {
-                if let Ok(rows) = stmt.query_map(params![fts_query, overfetch], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                }) {
-                    for row in rows.flatten() {
-                        let (id, src) = row;
-                        if let Some(ref allowed) = source_filter_set {
-                            if !allowed.contains(src.as_str()) {
-                                continue;
-                            }
-                        }
-                        fts_ranks.push(id);
-                        if fts_ranks.len() >= fetch_k {
-                            break;
-                        }
-                    }
+        let mut db = self.open()?;
+        let sql_error = |e: rusqlite::Error| e.to_string();
+        let conn = db.transaction().map_err(sql_error)?;
+        conn.execute_batch("CREATE TEMP TABLE allowed_docs(id TEXT PRIMARY KEY);")
+            .map_err(sql_error)?;
+        match source_paths {
+            Some(paths) => {
+                let mut insert = conn.prepare("INSERT OR IGNORE INTO allowed_docs SELECT id FROM documents WHERE source_path=?1").map_err(sql_error)?;
+                for path in paths {
+                    insert.execute([path]).map_err(sql_error)?;
                 }
+            }
+            None if cfg!(test) => {
+                conn.execute("INSERT INTO allowed_docs SELECT id FROM documents", [])
+                    .map_err(sql_error)?;
+            }
+            None => return Err("Explicit document scope required".into()),
+        }
+        let fetch_k = (top_k * 4).max(20);
+        let mut fts_ranks = Vec::<i64>::new();
+        if let Some(fts_query) = sanitize_fts_query(query) {
+            // Even a rowid bound leaves BM25 reading corpus-wide term
+            // frequencies. For bounded scopes build only the selected postings
+            // and use scope-local statistics. Keep large scopes on disk.
+            let small = source_paths.is_some_and(|p| p.len() <= 16);
+            let bounded = small && conn.query_row(
+                "SELECT COALESCE(sum(d.chunk_count),0)<=1000 AND COALESCE(sum(d.char_count),0)<=1250000
+                 FROM allowed_docs a CROSS JOIN documents d ON d.id=a.id",
+                [],|r|r.get::<_,bool>(0)).map_err(sql_error)?;
+            let sql = if bounded {
+                conn.prepare("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 LIMIT 0")
+                    .map_err(sql_error)?;
+                conn.execute_batch(
+                    "CREATE VIRTUAL TABLE temp.scope_fts USING fts5(
+                    content,document_name,content='',tokenize='porter unicode61');
+                    INSERT INTO scope_fts(rowid,content,document_name)
+                    SELECT c.id,c.content,c.document_name FROM allowed_docs a
+                    CROSS JOIN chunks c ON c.document_id=a.id ORDER BY c.id;",
+                )
+                .map_err(sql_error)?;
+                "SELECT rowid FROM scope_fts WHERE scope_fts MATCH ?1
+                 ORDER BY bm25(scope_fts), rowid LIMIT ?2"
+            } else if small {
+                "SELECT c.id FROM chunks_fts CROSS JOIN chunks c ON c.id=chunks_fts.rowid
+                JOIN allowed_docs a ON a.id=c.document_id
+                WHERE chunks_fts MATCH ?1 AND chunks_fts.rowid BETWEEN
+                 (SELECT min((SELECT min(id) FROM chunks WHERE document_id=d.id)) FROM allowed_docs d) AND
+                 (SELECT max((SELECT max(id) FROM chunks WHERE document_id=d.id)) FROM allowed_docs d)
+                ORDER BY bm25(chunks_fts), c.id LIMIT ?2"
+            } else {
+                "SELECT c.id FROM chunks_fts
+                JOIN chunks c ON c.id=chunks_fts.rowid JOIN allowed_docs a ON a.id=c.document_id
+                WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts), c.id LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql).map_err(sql_error)?;
+            let rows = stmt
+                .query_map(
+                    params![format!("content : ({fts_query})"), fetch_k],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            for row in rows {
+                fts_ranks.push(row.map_err(sql_error)?);
             }
         }
 
@@ -471,38 +612,41 @@ impl VectorStore {
         let mut vec_scored: Vec<(i64, f32)> = Vec::new();
         if let (Some(q_vec), Some(model_name)) = (query_embedding, embedding_model) {
             if !q_vec.is_empty() && !model_name.is_empty() {
+                // Legacy spaces have no verified fingerprint. Only low-level
+                // compatibility fixtures may ever compare their vectors.
+                let sql = if cfg!(test) && !model_name.starts_with("v3:") {
+                    "SELECT c.id, c.embedding FROM chunks c JOIN allowed_docs a ON a.id=c.document_id
+                     WHERE embedding IS NOT NULL AND embedding_model = ?1"
+                } else {
+                    "SELECT c.id,v.embedding FROM allowed_docs a CROSS JOIN chunks c ON c.document_id=a.id
+                     JOIN spans s ON s.chunk_id=c.id JOIN span_vectors v ON v.span_id=s.id
+                     WHERE v.fingerprint=?1"
+                };
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT id, source_path, embedding
-                         FROM chunks
-                         WHERE embedding IS NOT NULL AND embedding_model = ?1",
-                    )
+                    .prepare(sql)
                     .map_err(|e| format!("Failed to prepare vector scan: {e}"))?;
 
                 let rows = stmt
                     .query_map(params![model_name], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Vec<u8>>(2)?,
-                        ))
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
                     })
                     .map_err(|e| format!("Failed to scan embeddings: {e}"))?;
 
-                for row in rows.flatten() {
-                    let (id, src, blob) = row;
-                    if let Some(ref allowed) = source_filter_set {
-                        if !allowed.contains(src.as_str()) {
-                            continue;
-                        }
-                    }
+                for row in rows {
+                    let (id, blob) = row.map_err(sql_error)?;
                     if let Some(sim) = cosine_similarity_blob(q_vec, &blob) {
                         if sim > 0.05 {
                             vec_scored.push((id, sim));
+                            if vec_scored.len() >= fetch_k * 2 {
+                                vec_scored.sort_unstable_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+                                });
+                                vec_scored.truncate(fetch_k);
+                            }
                         }
                     }
                 }
-                vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 vec_scored.truncate(fetch_k);
             }
         }
@@ -523,31 +667,7 @@ impl VectorStore {
             entry.2 = true;
         }
 
-        // If neither FTS nor vector matched (e.g., query uses words absent from short doc),
-        // fall back to leading chunks of the requested sources so the assistant still has context.
-        let mut ranked_ids: Vec<(i64, f32, MatchSource)> = if scores.is_empty() {
-            let mut fallback = Vec::new();
-            let mut stmt = conn
-                .prepare("SELECT id, source_path FROM chunks ORDER BY chunk_index ASC LIMIT ?1")
-                .map_err(|e| format!("Failed to prepare fallback scan: {e}"))?;
-            let rows = stmt
-                .query_map(params![(fetch_k * 3) as i64], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("Failed fallback scan: {e}"))?;
-            for row in rows.flatten() {
-                if let Some(ref allowed) = source_filter_set {
-                    if !allowed.contains(row.1.as_str()) {
-                        continue;
-                    }
-                }
-                fallback.push((row.0, 0.005, MatchSource::Keyword));
-                if fallback.len() >= top_k {
-                    break;
-                }
-            }
-            fallback
-        } else {
+        let mut ranked_ids = {
             let mut list: Vec<(i64, f32, MatchSource)> = scores
                 .into_iter()
                 .map(|(id, (score, in_fts, in_vec))| {
@@ -559,7 +679,7 @@ impl VectorStore {
                     (id, score, src)
                 })
                 .collect();
-            list.sort_by(|a, b| b.1.total_cmp(&a.1));
+            list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             list.truncate((top_k * 3).max(top_k + 4));
             list
         };
@@ -574,7 +694,7 @@ impl VectorStore {
 
         let mut raw_winners = Vec::new();
         for (id, score, match_source) in ranked_ids.drain(..) {
-            if let Ok(Some(row)) = stmt
+            let row = stmt
                 .query_row(params![id], |row| {
                     Ok(RetrievedChunk {
                         document_name: row.get(0)?,
@@ -586,10 +706,8 @@ impl VectorStore {
                         match_source: match_source.clone(),
                     })
                 })
-                .optional()
-            {
-                raw_winners.push(row);
-            }
+                .map_err(sql_error)?;
+            raw_winners.push(row);
         }
 
         // 5. Deduplicate near-duplicates and enforce token_budget + top_k.
@@ -607,7 +725,7 @@ fn dedup_and_budget(
     top_k: usize,
     token_budget: usize,
 ) -> Vec<RetrievedChunk> {
-    let mut selected_tokens: Vec<HashSet<String>> = Vec::new();
+    let mut selected_tokens: Vec<(String, HashSet<String>)> = Vec::new();
     let mut out = Vec::new();
     let mut used_tokens = 0usize;
 
@@ -615,7 +733,7 @@ fn dedup_and_budget(
         if out.len() >= top_k {
             break;
         }
-        if !out.is_empty() && token_budget > 0 && used_tokens + chunk.token_count > token_budget {
+        if used_tokens + chunk.token_count > token_budget {
             continue;
         }
         let toks: HashSet<String> = chunk
@@ -624,14 +742,17 @@ fn dedup_and_budget(
             .take(80)
             .map(|t| t.to_lowercase())
             .collect();
-        let dup = selected_tokens.iter().any(|prev| {
+        let dup = selected_tokens.iter().any(|(path, prev)| {
+            if path != &chunk.source_path {
+                return false;
+            }
             let inter = toks.intersection(prev).count() as f32;
             let union = toks.union(prev).count().max(1) as f32;
             (inter / union) > 0.72
         });
         if !dup {
             used_tokens += chunk.token_count;
-            selected_tokens.push(toks);
+            selected_tokens.push((chunk.source_path.clone(), toks));
             out.push(chunk);
         }
     }
@@ -643,10 +764,7 @@ mod tests {
     use super::*;
 
     fn temp_store(label: &str) -> VectorStore {
-        let dir = std::env::temp_dir().join(format!(
-            "docusage-vs-{label}-{}",
-            Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("docusage-vs-{label}-{}", Uuid::new_v4()));
         VectorStore::new(dir.join("vectors.db"))
     }
 
@@ -676,7 +794,8 @@ mod tests {
                 None,
                 &[
                     ChunkInput {
-                        content: "The quantum calibration schedule runs every Friday morning.".into(),
+                        content: "The quantum calibration schedule runs every Friday morning."
+                            .into(),
                         chunk_index: 0,
                         token_count: 15,
                         embedding: None,
@@ -709,7 +828,14 @@ mod tests {
 
         // Query with punctuation that would break unescaped FTS5 queries.
         let res = store
-            .hybrid_search("What is the calibration schedule? (Friday!)", None, None, None, 5, 4000)
+            .hybrid_search(
+                "What is the calibration schedule? (Friday!)",
+                None,
+                None,
+                None,
+                5,
+                4000,
+            )
             .unwrap();
         assert!(res.used_fts);
         assert!(!res.used_vectors);
@@ -781,5 +907,63 @@ mod tests {
         assert_eq!(mismatch.chunks[0].chunk_index, 1);
 
         let _ = std::fs::remove_dir_all(store.db_path().parent().unwrap());
+    }
+
+    #[test]
+    fn question_words_cannot_displace_the_only_content_term() {
+        assert_eq!(
+            sanitize_fts_query("What is the rebate?").as_deref(),
+            Some("\"rebate\"")
+        );
+        assert_eq!(sanitize_fts_query("IS").as_deref(), Some("\"is\""));
+    }
+
+    #[test]
+    fn scope_precedes_both_rankings_and_misses_stay_empty() {
+        let store = temp_store("scope");
+        let chunk = |i| ChunkInput {
+            content: "needle".into(),
+            chunk_index: i,
+            token_count: 10,
+            embedding: Some(vec![1.0]),
+        };
+        store
+            .upsert_document(
+                "other",
+                "other",
+                900,
+                Some("test"),
+                &(0..150).map(chunk).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        store
+            .upsert_document("late", "late", 6, Some("test"), &[chunk(0)])
+            .unwrap();
+        let paths = ["late".to_string()];
+        let result = store
+            .hybrid_search("needle", Some(&[1.0]), Some("test"), Some(&paths), 1, 10)
+            .unwrap();
+        assert_eq!(result.chunks[0].source_path, "late");
+        assert_eq!(result.chunks[0].match_source, MatchSource::Hybrid);
+        for (query, scope, budget) in [
+            ("needle", &paths[..], 9),
+            ("unrelated", &paths, 100),
+            ("needle", &[], 100),
+        ] {
+            assert!(store
+                .hybrid_search(query, None, None, Some(scope), 1, budget)
+                .unwrap()
+                .chunks
+                .is_empty());
+        }
+        store
+            .open()
+            .unwrap()
+            .execute_batch("DROP TABLE chunks_fts; CREATE TABLE chunks_fts(content TEXT)")
+            .unwrap();
+        assert!(store
+            .hybrid_search("needle", None, None, Some(&paths), 1, 100)
+            .is_err());
+        std::fs::remove_dir_all(store.db_path().parent().unwrap()).unwrap();
     }
 }

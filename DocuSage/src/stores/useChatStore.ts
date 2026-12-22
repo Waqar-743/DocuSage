@@ -1,8 +1,8 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
-import { createEmptyChat, loadOrMigrateState, persistV2State } from '../lib/migration';
+import { createEmptyChat, loadOrMigrateState, mirror, parseBackup, persistV2State, recoveredState } from '../lib/migration';
 import type {
-  ChatBranch,
+  DocumentComparison, ChatPlan, ChatBranch,
   ChatFolder,
   ChatMessageItem,
   ChatSession,
@@ -31,6 +31,15 @@ export type SearchMatch = {
 };
 
 type ChatState = {
+  checkpointWorkspace: () => Promise<void>;
+  searchWorkspace: (query:string,offset?:number) => Promise<api.HistoryHit[]>;
+  recoveryBackup: () => Promise<string | null>;
+  pendingPlans: ChatPlan[];
+  saveComparison: (comparison: DocumentComparison) => void;
+  confirmPlan: (id: string) => Promise<void>;
+  cancelPlan: (id: string) => Promise<void>;
+  excludeHistory: (id: string) => Promise<void>;
+  detachEverywhere: (path: string) => void;
   chats: ChatSession[];
   folders: ChatFolder[];
   activeChatId: string;
@@ -72,7 +81,7 @@ type ChatState = {
 
   // Messaging & Streaming
   sendMessage: (prompt: string, opts?: { providerId?: string; modelOverride?: string }) => Promise<void>;
-  handleStreamToken: (requestId: string, token: string, done: boolean) => void;
+  handleStreamToken: (requestId: string, token: string, done: boolean, sequence?:number) => void;
   handleStreamContext: (telemetry: ContextTelemetry) => void;
   stopActiveChatStream: () => Promise<void>;
   isChatStreaming: (chatId: string) => boolean;
@@ -84,7 +93,9 @@ type ChatState = {
   stopCompare: () => Promise<void>;
 
   // Export / Import Backup
-  exportBackupJson: () => string;
+  exportBackupJson: (options?: { paths?: boolean; excerpts?: boolean }) => string;
+  purgeEvidence: (documentId:string) => void;
+  retainedEvidence: (id:string) => import('../types').Evidence|null;
   importBackupJson: (raw: string) => boolean;
   exportChatMarkdown: (chatId: string) => string;
   resetFromStorage: () => void;
@@ -103,7 +114,7 @@ function syncPersist(state: Pick<ChatState, 'chats' | 'folders' | 'activeChatId'
   // A full write supersedes any pending draft write.
   cancelScheduledPersist();
   const cur = loadOrMigrateState();
-  persistV2State({
+  return persistV2State({
     ...cur,
     chats: state.chats,
     folders: state.folders,
@@ -130,7 +141,7 @@ function schedulePersist(read: () => ChatState) {
  * each as its own state update re-rendered the chat for every token; we now
  * coalesce them and apply at most once per animation frame.
  */
-const pendingTokens = new Map<string, { text: string; done: boolean }>();
+const pendingTokens = new Map<string, string>();
 let tokenFlushHandle: number | null = null;
 
 const scheduleFrame: (cb: () => void) => number =
@@ -138,9 +149,125 @@ const scheduleFrame: (cb: () => void) => number =
     ? (cb) => requestAnimationFrame(cb)
     : (cb) => setTimeout(cb, 16) as unknown as number;
 
+type Decision = 'send' | 'cancel' | 'exclude';
+const reviews = new Map<string, (decision: Decision) => void>();
+const stopped = new Set<string>();
+const lastSequence = new Map<string,number>();
+const awaitingPaint = new Set<string>();
+
+function markFirstPaint(id:string) {
+  if (!awaitingPaint.delete(id)) return;
+  scheduleFrame(() => scheduleFrame(() => {
+    const start = 'docusage:submit:' + id;
+    const end = 'docusage:paint:' + id;
+    performance.mark(end);
+    if (performance.getEntriesByName(start).length) {
+      performance.measure('docusage:submit-to-paint', start, end);
+      if (performance.getEntriesByName('docusage:submit-to-paint').length > 256)
+        performance.clearMeasures('docusage:submit-to-paint');
+    }
+    performance.clearMarks(start);
+    performance.clearMarks(end);
+  }));
+}
+
+async function stopRequest(id: string) {
+  const plan = useChatStore.getState().pendingPlans.find(p => p.requestId === id);
+  if (plan) reviews.get(plan.planId)?.('cancel');
+  stopped.add(id);
+  await api.stopChat(id).catch(() => {});
+}
+
+function cancelReviews(chatId?: string) {
+  const {activeStreams} = useChatStore.getState();
+  for (const [id, meta] of Object.entries(activeStreams)) {
+    if ((!chatId || meta.chatId === chatId) && reviewing.has(id)) void stopRequest(id);
+  }
+}
+
+const reviewing = new Set<string>();
+async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse> {
+  const id = req.requestId;
+  const accept = (response:api.ChatSendResponse) => {
+    if (stopped.has(id)) throw Error('Generation stopped.');
+    return response;
+  };
+  try {
+    if (req.providerId === 'local') return accept(await api.chatSend(req));
+    reviewing.add(id);
+    while (true) {
+      const plan = await api.prepareChat(req);
+      if (stopped.has(id)) {
+        await api.stopChat(id);
+        throw Error('Review cancelled');
+      }
+      const decision = await new Promise<Decision>(resolve => {
+        const timer = setTimeout(() => reviews.get(plan.planId)?.('cancel'), Math.max(0, plan.expiresAt - Date.now()));
+        reviews.set(plan.planId, choice => {
+          clearTimeout(timer);
+          reviews.delete(plan.planId);
+          useChatStore.setState(s => ({pendingPlans: s.pendingPlans.filter(p => p.planId !== plan.planId)}));
+          resolve(choice);
+        });
+        useChatStore.setState(s => ({pendingPlans: [...s.pendingPlans, plan]}));
+      });
+      if (decision === 'send' && !stopped.has(id)) {
+        reviewing.delete(id);
+        const full = plan.telemetry.mode === 'full' || !!plan.telemetry.scope?.some(d=>d.fullText);
+        return accept(await api.confirmChat(plan.planId, full));
+      }
+      await api.stopChat(id);
+      if (decision !== 'exclude') throw Error('Review cancelled or expired');
+      req = {...req, history: []};
+    }
+  } finally {
+    reviewing.delete(id);
+    stopped.delete(id);
+    lastSequence.delete(id);
+    pendingTokens.delete(id);
+  }
+}
+
 const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
+  checkpointWorkspace: async () => {
+    if (recoveredState() !== null || !syncPersist(get())) throw Error('Export unreadable data before checkpointing');
+    const state=loadOrMigrateState();
+    await mirror(state);
+    const copy=await api.recoverChats();
+    if (!copy || JSON.stringify(copy.chats.map(c=>c.id)) !== JSON.stringify(state.chats.map(c=>c.id)) ||
+        copy.activeChatId !== state.activeChatId) throw Error('Incomplete checkpoint');
+    localStorage.setItem('docusage:experimental-checkpoints','true');
+    // Capture edits made while the first SQLite write was pending.
+    await mirror(loadOrMigrateState());
+  },
+  searchWorkspace: (query,offset) => api.searchHistory(query,offset),
+  recoveryBackup: async () => {
+    const backup = await api.recoverChats();
+    return backup ? JSON.stringify(backup) : null;
+  },
+  pendingPlans: [],
+  saveComparison: comparison => {
+    const current = get().getActiveChat();
+    const message:ChatMessageItem = {id:crypto.randomUUID(),sender:'bot',createdAt:Date.now(),comparison,
+      text:api.comparisonMarkdown(comparison)};
+    set(s => ({chats:s.chats.map(c => c.id !== current.id ? c : {...c, updatedAt:Date.now(),
+      branches:c.branches.map(b => b.id !== c.activeBranchId ? b : {...b,messages:[...b.messages,message]})})}));
+    syncPersist(get());
+  },
+  confirmPlan: async id => { reviews.get(id)?.('send'); },
+  cancelPlan: async id => { reviews.get(id)?.('cancel'); },
+  excludeHistory: async id => { reviews.get(id)?.('exclude'); },
+  detachEverywhere: path => {
+    const affected = new Set(get().chats.filter(c=>c.attachedDocPaths.includes(path)).map(c=>c.id));
+    for (const [id,stream] of Object.entries(get().activeStreams)) {
+      if (affected.has(stream.chatId)) void stopRequest(id);
+    }
+    set(s=>({chats:s.chats.map(c=>affected.has(c.id) ?
+      {...c,attachedDocPaths:c.attachedDocPaths.filter(p=>p!==path),updatedAt:Date.now()} : c)}));
+    syncPersist(get());
+  },
   chats: boot.chats,
   folders: boot.folders,
   activeChatId: boot.activeChatId,
@@ -209,7 +336,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ([, meta]) => meta.kind === 'chat' && meta.chatId === chatId,
     );
     for (const [reqId] of runningEntries) {
-      void api.stopChat(reqId).catch(() => {});
+      void stopRequest(reqId);
     }
     set((s) => {
       const remaining = s.chats.filter((c) => c.id !== chatId);
@@ -313,7 +440,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       chats: s.chats.map((c) => {
         if (c.id !== chatId || c.branches.length <= 1) return c;
-        const branches = c.branches.filter((b) => b.id !== branchId);
+        const branches = c.branches.filter((b) => b.id !== branchId).map(b=>b.parentBranchId===branchId ?
+          {...b,parentBranchId:null,forkedFromMessageId:null} : b);
         const activeBranchId = c.activeBranchId === branchId ? branches[0].id : c.activeBranchId;
         return { ...c, branches, activeBranchId };
       }),
@@ -322,6 +450,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   attachDocToChat: (chatId, path) => {
+    cancelReviews(chatId);
     set((s) => ({
       chats: s.chats.map((c) =>
         c.id === chatId && !c.attachedDocPaths.includes(path)
@@ -333,6 +462,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   detachDocFromChat: (chatId, path) => {
+    cancelReviews(chatId);
     set((s) => ({
       chats: s.chats.map((c) =>
         c.id === chatId
@@ -344,6 +474,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   setDraft: (chatId, value) => {
+    cancelReviews(chatId);
     set((s) => ({ drafts: { ...s.drafts, [chatId]: value } }));
     schedulePersist(get);
   },
@@ -438,12 +569,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       providerState.dismissLocalSetup();
     }
 
-    const providerLabel = provider?.name ?? 'Local';
+    const providerLabel = provider?.name ?? (targetProviderId === 'local' ? 'Local' : targetProviderId);
     const modelLabel =
       opts?.modelOverride ??
       (provider?.provider === 'local' ? providerState.connectedModel ?? 'GGUF' : provider?.model ?? undefined);
 
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (localStorage.getItem('docusage:local-metrics') === 'true') {
+      performance.mark('docusage:submit:' + requestId);
+      awaitingPaint.add(requestId);
+    }
     const userMsg: ChatMessageItem = {
       id: `user-${Date.now()}`,
       sender: 'user',
@@ -462,10 +597,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       modelLabel,
     };
 
-    const history = branch.messages
-      .filter((m) => !m.isError && m.text.trim().length > 0)
-      .slice(-16)
-      .map((m) => ({ sender: m.sender, text: m.text }));
+    const history:api.ChatHistoryMessage[] = [];
+    for (let i=branch.messages.length-1; i>0 && history.length<16; i--) {
+      const pair=branch.messages.slice(i-1,i+1);
+      if (pair[0].sender!=='user' || pair[1].sender!=='bot' ||
+          pair.some(m=>m.isError || m.interrupted || m.comparison || m.isStreaming || !m.text.trim())) continue;
+      history.unshift(...pair.map(({sender,text})=>({sender,text})));
+      i--;
+    }
 
     const shouldAutoTitle =
       branch.messages.length === 0 && (chat.name === 'New Chat' || chat.name === 'Welcome Chat');
@@ -493,7 +632,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     syncPersist(get());
 
     try {
-      const response = await api.chatSend({
+      const response = await dispatch({
         prompt,
         history,
         requestId,
@@ -503,6 +642,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
 
       useDocumentStore.getState().recordTelemetry(response.telemetry);
+      if (response.reply.trim() && !response.stopped) markFirstPaint(requestId);
       set((s) => {
         const nextStreams = { ...s.activeStreams };
         delete nextStreams[requestId];
@@ -521,7 +661,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                             m.id === botMsgId
                               ? {
                                   ...m,
-                                  text: response.reply || m.text,
+                                  text: response.reply || m.text, interrupted: response.stopped,
                                   isStreaming: false,
                                   telemetry: response.telemetry,
                                 }
@@ -553,7 +693,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                           ...b,
                           messages: b.messages.map((m) =>
                             m.id === botMsgId
-                              ? { ...m, text: message, isStreaming: false, isError: true }
+                              ? { ...m, text: message, isStreaming: false, isError: true, interrupted:true, telemetry:undefined }
                               : m,
                           ),
                         }
@@ -565,19 +705,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
       syncPersist(get());
+    } finally {
+      if (awaitingPaint.delete(requestId)) performance.clearMarks('docusage:submit:' + requestId);
     }
   },
 
-  handleStreamToken: (requestId, token, done) => {
-    if (!get().activeStreams[requestId]) return;
-    const prev = pendingTokens.get(requestId);
-    pendingTokens.set(requestId, { text: (prev?.text ?? '') + token, done: done || Boolean(prev?.done) });
+  handleStreamToken: (requestId, token, done, sequence) => {
+    if (!get().activeStreams[requestId] || stopped.has(requestId)) return;
+    const last = lastSequence.get(requestId) ?? 0;
+    if (last===Infinity || (sequence!==undefined && sequence<=last)) return;
+    lastSequence.set(requestId,done ? Infinity : sequence ?? last+1);
+    pendingTokens.set(requestId, (pendingTokens.get(requestId) ?? '') + token);
 
     const flush = () => {
       tokenFlushHandle = null;
       const batch = Array.from(pendingTokens.entries());
       pendingTokens.clear();
-      for (const [reqId, chunk] of batch) applyStreamChunk(reqId, chunk.text, chunk.done);
+      for (const [reqId, chunk] of batch) applyStreamChunk(reqId, chunk);
     };
 
     if (done) {
@@ -587,8 +731,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
   handleStreamContext: (telemetry) => {
-    useDocumentStore.getState().recordTelemetry(telemetry);
     const meta = get().activeStreams[telemetry.requestId];
+    if (!meta || stopped.has(telemetry.requestId)) return;
+    useDocumentStore.getState().recordTelemetry(telemetry);
     if (!meta || meta.kind !== 'chat') return;
     set((s) => ({
       chats: s.chats.map((c) =>
@@ -617,7 +762,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ([, meta]) => meta.kind === 'chat' && meta.chatId === activeChat.id,
     );
     for (const [reqId] of entries) {
-      await api.stopChat(reqId).catch(() => {});
+      await stopRequest(reqId);
     }
   },
 
@@ -627,6 +772,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   runCompare: async (rawPrompt, targets) => {
     const prompt = rawPrompt.trim();
     if (!prompt || targets.length < 2) return;
+    if (targets.filter(t => t.providerId === 'local').length > 1) {
+      useUiStore.getState().pushToast('error', 'Choose only one built-in model.');
+      return;
+    }
 
     const chat = get().getActiveChat();
     const attachedPaths = chat.attachedDocPaths;
@@ -661,7 +810,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const target = targets[idx];
         const t0 = performance.now();
         try {
-          const res = await api.chatSend({
+          const res = await dispatch({
             prompt,
             history: [],
             requestId: col.requestId,
@@ -677,7 +826,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               activeStreams: streams,
               compareResults: s.compareResults.map((r) =>
                 r.requestId === col.requestId
-                  ? { ...r, text: res.reply || r.text, isStreaming: false, durationMs, telemetry: res.telemetry }
+                  ? { ...r, text: res.reply || r.text, isError: res.stopped, isStreaming: false, durationMs, telemetry: res.telemetry }
                   : r,
               ),
             };
@@ -704,34 +853,63 @@ export const useChatStore = create<ChatState>((set, get) => ({
   stopCompare: async () => {
     const entries = Object.entries(get().activeStreams).filter(([, m]) => m.kind === 'compare');
     for (const [reqId] of entries) {
-      await api.stopChat(reqId).catch(() => {});
+      await stopRequest(reqId);
     }
   },
 
-  exportBackupJson: () => {
+  retainedEvidence: id => {
+    for (const message of get().getActiveBranch().messages) {
+      const cited=message.telemetry?.citations.find(c=>c.cited && c.evidence?.id===id)?.evidence;
+      if (cited) return structuredClone(cited);
+      const pair=message.comparison;
+      const saved=pair && [...pair.left,...pair.right].find(e=>e.id===id);
+      if (saved) return structuredClone(saved);
+    }
+    return null;
+  },
+  purgeEvidence: documentId => {
+    const path = useDocumentStore.getState().documents.find(d=>d.id===documentId)?.path;
+    set(s => ({chats:s.chats.map(c => ({...c, branches:c.branches.map(b => ({...b,
+      messages:b.messages.map(m => {
+        const next = {...m};
+        if (m.telemetry) next.telemetry = {...m.telemetry, scope:m.telemetry.scope?.filter(d=>d.documentId!==documentId),
+          citations:m.telemetry.citations.filter(hit =>
+          hit.evidence?.documentId !== documentId && (!path || hit.sourcePath !== path))};
+        if (m.comparison && (m.comparison.leftDocumentId===documentId || m.comparison.rightDocumentId===documentId ||
+            [...m.comparison.left,...m.comparison.right].some(hit=>hit.documentId===documentId))) {
+          delete next.comparison;
+          next.text = 'Comparison evidence purged.';
+        }
+        return next;
+      })
+    }))}))}));
+    useDocumentStore.setState({latestTelemetry:null,telemetryHistory:[],comparison:null,selectedEvidence:null,results:[]});
+    syncPersist(get());
+  },
+  exportBackupJson: (options = {}) => {
     const { chats, folders, activeChatId, drafts } = get();
-    const { theme, sidebarWidth, sidebarCollapsed } = useUiStore.getState();
+    const { theme, appOpacity, sidebarWidth, sidebarCollapsed } = useUiStore.getState();
     return JSON.stringify(
-      { version: 2, exportedAt: new Date().toISOString(), theme, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
-      null,
+      { version: 2, contents: 'Plaintext conversations, drafts, folders and interface settings. Message text may contain private quotes.', exportedAt: new Date().toISOString(), theme, appOpacity, chats, folders, activeChatId, drafts, sidebarWidth, sidebarCollapsed },
+      (key, value) => {
+        if (!options.paths && key === 'attachedDocPaths') return [];
+        if (!options.paths && key === 'sourcePath') return '';
+        if (!options.excerpts && ['telemetry','comparison'].includes(key)) return undefined;
+        return value;
+      },
       2,
     );
   },
 
   importBackupJson: (raw) => {
     try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed.chats) || parsed.chats.length === 0) return false;
-      const activeChatId = parsed.chats.some((c: ChatSession) => c.id === parsed.activeChatId)
-        ? parsed.activeChatId
-        : parsed.chats[0].id;
-      set({
-        chats: parsed.chats,
-        folders: Array.isArray(parsed.folders) ? parsed.folders : [],
-        activeChatId,
-        drafts: parsed.drafts ?? {},
-      });
-      syncPersist(get());
+      if (Object.keys(get().activeStreams).length) return false;
+      const parsed = parseBackup(raw);
+      if (!persistV2State(parsed)) return false;
+      cancelScheduledPersist();
+      const {chats,folders,activeChatId,drafts,theme,appOpacity,sidebarWidth,sidebarCollapsed} = parsed;
+      set({chats,folders,activeChatId,drafts});
+      useUiStore.setState({theme,appOpacity,sidebarWidth,sidebarCollapsed});
       useUiStore.getState().pushToast('success', `Imported ${parsed.chats.length} chat(s) from backup.`);
       return true;
     } catch {
@@ -756,16 +934,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 }));
 
-function applyStreamChunk(requestId: string, token: string, done: boolean) {
+function applyStreamChunk(requestId: string, token: string) {
   const { getState: get, setState: set } = useChatStore;
   const meta = get().activeStreams[requestId];
-  if (!meta) return;
+  if (!meta || stopped.has(requestId)) return;
 
+  if (token.trim()) markFirstPaint(requestId);
   if (meta.kind === 'compare') {
     set((s) => ({
       compareResults: s.compareResults.map((col) =>
         col.requestId === requestId
-          ? { ...col, text: col.text + token, isStreaming: !done }
+          ? { ...col, text: col.text + token }
           : col,
       ),
     }));
@@ -783,7 +962,7 @@ function applyStreamChunk(requestId: string, token: string, done: boolean) {
                     ...b,
                     messages: b.messages.map((m) =>
                       m.id === meta.messageId
-                        ? { ...m, text: m.text + token, isStreaming: !done }
+                        ? { ...m, text: m.text + token }
                         : m,
                     ),
                   }

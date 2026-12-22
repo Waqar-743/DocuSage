@@ -1,39 +1,20 @@
-//! Pluggable Offline + Online Embedding Service.
-//!
-//! Supports:
-//! - Offline `llama-server` (`/v1/embeddings`)
-//! - Offline/Local Ollama (`/api/embed`)
-//! - Online Google Gemini (`batchEmbedContents` with `gemini-embedding-001`)
-//! - Online/Local OpenAI-compatible (`/v1/embeddings`)
-//! - Zero-dependency fallback (`Ok(None)`) so SQLite FTS5 BM25 always works offline without errors.
-
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+//! Legacy settings only. Indexing and retrieval have no network transport.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::providers::{AiProviderConfig, AiProviderKind};
-use crate::services::ai_client::{redact_secret, AiHttpClient};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum EmbeddingBackendKind {
-    /// Automatically pick the best available backend (local llama-server -> Ollama -> active cloud provider -> FTS5-only).
     Auto,
-    /// Disable dense vectors; use pure zero-dependency SQLite FTS5 BM25.
     None,
-    /// Use the built-in `llama-server` `/v1/embeddings` endpoint.
     LocalLlama,
-    /// Use Ollama `/api/embed`.
     Ollama,
-    /// Use Google Gemini `batchEmbedContents`.
     Gemini,
-    /// Use OpenAI / OpenAI-compatible `/v1/embeddings`.
     OpenAiCompatible,
 }
 
 impl Default for EmbeddingBackendKind {
     fn default() -> Self {
-        Self::Auto
+        Self::None
     }
 }
 
@@ -50,7 +31,7 @@ pub struct EmbeddingConfig {
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
-            backend: EmbeddingBackendKind::Auto,
+            backend: EmbeddingBackendKind::None,
             model: String::new(),
             base_url: None,
             provider_id: None,
@@ -58,341 +39,250 @@ impl Default for EmbeddingConfig {
     }
 }
 
-pub struct EmbeddingBatchResult {
-    pub model_id: String,
-    pub vectors: Vec<Vec<f32>>,
-}
-
-/// Resolve an embedding target from explicit `EmbeddingConfig`, running `llama-server`,
-/// or the active AI provider. Returns `None` if no embedding backend is available
-/// (graceful fallback to SQLite FTS5 BM25).
-#[allow(clippy::too_many_arguments)]
-pub async fn embed_texts(
-    http: &AiHttpClient,
-    config: &EmbeddingConfig,
-    texts: &[String],
-    local_embed_server: Option<(String, String)>,
-    active_provider: Option<&AiProviderConfig>,
-    api_key: Option<&str>,
-) -> Option<EmbeddingBatchResult> {
-    if texts.is_empty() || config.backend == EmbeddingBackendKind::None {
-        return None;
-    }
-
-    match config.backend {
-        EmbeddingBackendKind::None => None,
-        EmbeddingBackendKind::LocalLlama => {
-            let (base, model) = local_embed_server?;
-            let model_name = if config.model.trim().is_empty() {
-                model
-            } else {
-                config.model.trim().to_string()
-            };
-            embed_openai_compatible(http, &base, &model_name, "", texts)
-                .await
-                .ok()
-        }
-        EmbeddingBackendKind::Ollama => {
-            let base = config
-                .base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("http://localhost:11434")
-                .trim_end_matches('/');
-            let model = if config.model.trim().is_empty() {
-                "nomic-embed-text"
-            } else {
-                config.model.trim()
-            };
-            embed_ollama(http, base, model, texts).await.ok()
-        }
-        EmbeddingBackendKind::Gemini => {
-            let key = api_key.filter(|k| !k.trim().is_empty())?;
-            let base = config
-                .base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
-                .trim_end_matches('/');
-            let model = if config.model.trim().is_empty() {
-                "gemini-embedding-001"
-            } else {
-                config.model.trim()
-            };
-            embed_gemini(http, base, model, key, texts).await.ok()
-        }
-        EmbeddingBackendKind::OpenAiCompatible => {
-            let base = config
-                .base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://api.openai.com/v1")
-                .trim_end_matches('/');
-            let model = if config.model.trim().is_empty() {
-                "text-embedding-3-small"
-            } else {
-                config.model.trim()
-            };
-            embed_openai_compatible(http, base, model, api_key.unwrap_or(""), texts)
-                .await
-                .ok()
-        }
-        EmbeddingBackendKind::Auto => {
-            // 1. Prefer offline running llama-server if available.
-            if let Some((base, model)) = local_embed_server {
-                if let Ok(res) = embed_openai_compatible(http, &base, &model, "", texts).await {
-                    return Some(res);
-                }
-            }
-            // 2. Otherwise use the active provider if it natively supports embeddings.
-            let provider = active_provider?;
-            let key = api_key.unwrap_or("");
-            match provider.provider {
-                AiProviderKind::GoogleGemini if !key.trim().is_empty() => {
-                    let base = provider
-                        .base_url
-                        .as_deref()
-                        .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
-                        .trim_end_matches('/');
-                    let model = if config.model.trim().is_empty() {
-                        "gemini-embedding-001"
-                    } else {
-                        config.model.trim()
-                    };
-                    embed_gemini(http, base, model, key, texts).await.ok()
-                }
-                AiProviderKind::OpenAi if !key.trim().is_empty() => {
-                    let base = provider
-                        .base_url
-                        .as_deref()
-                        .unwrap_or("https://api.openai.com/v1")
-                        .trim_end_matches('/');
-                    let model = if config.model.trim().is_empty() {
-                        "text-embedding-3-small"
-                    } else {
-                        config.model.trim()
-                    };
-                    embed_openai_compatible(http, base, model, key, texts)
-                        .await
-                        .ok()
-                }
-                AiProviderKind::OllamaLocal | AiProviderKind::OllamaRemote => {
-                    let base = provider
-                        .base_url
-                        .as_deref()
-                        .unwrap_or("http://localhost:11434")
-                        .trim_end_matches('/');
-                    let model = if config.model.trim().is_empty() {
-                        "nomic-embed-text"
-                    } else {
-                        config.model.trim()
-                    };
-                    embed_ollama(http, base, model, texts).await.ok()
-                }
-                AiProviderKind::LmStudio | AiProviderKind::LmStudioRemote => {
-                    let base = provider
-                        .base_url
-                        .as_deref()
-                        .unwrap_or("http://localhost:1234/v1")
-                        .trim_end_matches('/');
-                    let model = if config.model.trim().is_empty() {
-                        "text-embedding-nomic-embed-text-v1.5"
-                    } else {
-                        config.model.trim()
-                    };
-                    embed_openai_compatible(http, base, model, key, texts)
-                        .await
-                        .ok()
-                }
-                _ => None,
-            }
-        }
+#[test]
+fn legacy_profiles_cannot_enable_embedding_dispatch() {
+    use crate::state::RagConfig;
+    for backend in [
+        "auto",
+        "none",
+        "localLlama",
+        "ollama",
+        "gemini",
+        "openAiCompatible",
+    ] {
+        let cfg: RagConfig = serde_json::from_value(serde_json::json!({
+            "embedding":{"backend":backend,"providerId":"sentinel","baseUrl":"https://example.invalid"}
+        })).unwrap();
+        let effective = cfg.lexical().embedding;
+        assert_eq!(effective.backend, EmbeddingBackendKind::None);
+        assert!(effective.provider_id.is_none() && effective.base_url.is_none());
     }
 }
 
-async fn embed_openai_compatible(
-    http: &AiHttpClient,
-    base_url: &str,
-    model: &str,
-    api_key: &str,
-    texts: &[String],
-) -> Result<EmbeddingBatchResult, String> {
-    let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if !api_key.trim().is_empty() {
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
-                .map_err(|e| format!("Invalid embedding auth header: {e}"))?,
-        );
+#[test]
+fn fresh_defaults_and_legacy_profiles_are_lexical() {
+    let defaults = crate::state::RagConfig::default();
+    assert_eq!(defaults.embedding.backend, EmbeddingBackendKind::None);
+    let legacy: crate::state::RagConfig =
+        serde_json::from_str(r#"{"topK":4,"embedding":{"backend":"gemini","model":"secret"}}"#)
+            .unwrap();
+    let effective = legacy.clone().lexical();
+    assert_eq!(effective.top_k, 4);
+    assert_eq!(legacy.embedding.model, "secret");
+    assert_eq!(effective.embedding.model, "");
+}
+
+// Deliberately test-only until there is a reviewed file, reference set and a passing scorecard.
+#[cfg(test)]
+mod experiment {
+    use llama_cpp_2::{
+        context::params::{LlamaContextParams, LlamaPoolingType},
+        llama_backend::LlamaBackend,
+        llama_batch::LlamaBatch,
+        model::{params::LlamaModelParams, LlamaModel},
+    };
+    use sha2::{Digest, Sha256};
+    const PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+    use crate::services::vector_store::{encode_embedding, VectorStore};
+
+    fn fingerprint(pin: &str) -> Result<String, String> {
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid digest".into());
+        }
+        Ok(format!(
+            "v3:bge-small-en-v1.5:{}:gguf-tokenizer:llama-0.1.159:512:cls:l2:384:{PREFIX}",
+            pin.to_ascii_lowercase()
+        ))
     }
 
-    let mut all_vectors = Vec::with_capacity(texts.len());
-    for batch in texts.chunks(32) {
-        let body = serde_json::json!({
-            "model": model,
-            "input": batch,
-        });
-        let resp = http
-            .api_client
-            .post(&url)
-            .headers(headers.clone())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| redact_secret(&format!("Embedding request failed: {}", e.without_url()), api_key))?;
-        if !resp.status().is_success() {
-            return Err(format!("Embedding endpoint returned HTTP {}", resp.status()));
+    // Exactly one reviewed batch. Each committed row is its own resume marker.
+    // Inference and hashing finish before the transaction starts.
+    fn commit_batch(
+        store: &VectorStore,
+        pin: &str,
+        expected: &[String],
+        output: Vec<(usize, Vec<f32>)>,
+        free: u64,
+    ) -> Result<(), String> {
+        if free < 1024 * 1024 * 1024 {
+            return Err("Pause enrichment and unload encoder".into());
         }
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid embedding response JSON: {e}"))?;
-        let data = json["data"]
-            .as_array()
-            .ok_or_else(|| "Embedding response missing data array.".to_string())?;
-        for item in data {
-            let vec: Vec<f32> = item["embedding"]
-                .as_array()
-                .ok_or_else(|| "Embedding item missing vector.".to_string())?
+        if expected.is_empty()
+            || expected.len() > 32
+            || output.len() != expected.len()
+            || expected
                 .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-            if vec.is_empty() {
-                return Err("Received empty embedding vector.".into());
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != expected.len()
+        {
+            return Err("Invalid batch".into());
+        }
+        let space = fingerprint(pin)?;
+        let mut rows = std::collections::BTreeMap::new();
+        for (index, vector) in output {
+            if index >= expected.len()
+                || rows
+                    .insert(index, encode_embedding(&normalize(&vector)?))
+                    .is_some()
+            {
+                return Err("Invalid output index".into());
             }
-            all_vectors.push(vec);
         }
+        let mut db = store.open()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for (index, bytes) in rows {
+            tx.execute(
+                "INSERT INTO span_vectors(span_id,fingerprint,embedding) VALUES(?1,?2,?3)
+                ON CONFLICT(span_id,fingerprint) DO UPDATE SET embedding=excluded.embedding",
+                rusqlite::params![expected[index], space, bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
-    if all_vectors.len() != texts.len() {
-        return Err("Embedding count mismatch.".into());
+    #[test]
+    fn batch_rejects_missing_duplicate_stale_and_low_memory_outputs() {
+        use crate::services::index_jobs::Publication;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let db = VectorStore::new(root.join("workspace-v3.db"));
+        let path = root.join("terms.txt");
+        let file = path.to_str().unwrap();
+        let publish = |text: &str| {
+            std::fs::write(file, text).unwrap();
+            let data = Publication::extract(file, &Default::default()).unwrap();
+            let id = db.publish(file, "terms.txt", &data).unwrap();
+            format!("{id}:{}:0", data.revision)
+        };
+        let span = publish("notice period");
+        let pin = "a".repeat(64);
+        let vec = vec![1.; 384];
+        let ids = [span.clone()];
+        let save = |ids: &[String], output, free| commit_batch(&db, &pin, ids, output, free);
+        assert!(save(&ids, vec![], u64::MAX).is_err());
+        assert!(save(&ids, vec![(0, vec.clone())], 0).is_err());
+        assert!(save(
+            &[span.clone(), "missing".into()],
+            vec![(0, vec.clone()), (0, vec.clone())],
+            u64::MAX
+        )
+        .is_err());
+        assert!(save(
+            &[span.clone(), "missing".into()],
+            vec![(1, vec.clone()), (0, vec.clone())],
+            u64::MAX
+        )
+        .is_err());
+        let search = |pin: &str| {
+            db.hybrid_search(
+                "delay",
+                Some(&vec),
+                Some(&fingerprint(pin).unwrap()),
+                Some(&[file.to_owned()]),
+                1,
+                200,
+            )
+            .unwrap()
+            .used_vectors
+        };
+        assert!(!search(&pin));
+        save(&ids, vec![(0, vec.clone())], u64::MAX).unwrap();
+        assert!(search(&pin));
+        assert!(!search(&"b".repeat(64)));
+        publish("updated notice period");
+        assert!(!search(&pin));
+        assert!(save(&ids, vec![(0, vec.clone())], u64::MAX).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
-    Ok(EmbeddingBatchResult {
-        model_id: format!("openai:{model}"),
-        vectors: all_vectors,
-    })
-}
 
-async fn embed_ollama(
-    http: &AiHttpClient,
-    base_url: &str,
-    model: &str,
-    texts: &[String],
-) -> Result<EmbeddingBatchResult, String> {
-    let url = format!("{}/api/embed", base_url.trim_end_matches('/'));
-    let mut all_vectors = Vec::with_capacity(texts.len());
-
-    for batch in texts.chunks(32) {
-        let body = serde_json::json!({
-            "model": model,
-            "input": batch,
-        });
-        let resp = http
-            .api_client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Ollama embed failed: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("Ollama embed returned HTTP {}", resp.status()));
+    fn normalize(input: &[f32]) -> Result<Vec<f32>, String> {
+        let norm = input.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if input.len() != 384 || !norm.is_finite() || norm <= f32::EPSILON {
+            return Err("Invalid encoder output".into());
         }
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid Ollama embed JSON: {e}"))?;
-        let embeddings = json["embeddings"]
-            .as_array()
-            .ok_or_else(|| "Ollama embed missing embeddings array.".to_string())?;
-        for row in embeddings {
-            let vec: Vec<f32> = row
-                .as_array()
-                .ok_or_else(|| "Invalid Ollama embedding vector.".to_string())?
+        Ok(input.iter().map(|v| v / norm).collect())
+    }
+
+    #[test]
+    fn reject_unusable_vectors() {
+        for bad in [
+            vec![0.; 384],
+            vec![f32::NAN; 384],
+            vec![f32::INFINITY; 384],
+            vec![1.; 383],
+        ] {
+            assert!(normalize(&bad).is_err())
+        }
+        let out = normalize(&[1.; 384]).unwrap();
+        assert!((out.iter().map(|x| x * x).sum::<f32>() - 1.).abs() < 0.0001);
+    }
+
+    #[test]
+    #[ignore = "requires a separately reviewed BGE-small-en-v1.5 GGUF and reference outputs"]
+    fn encoder_parity() -> Result<(), String> {
+        let path = std::env::var("DOCUSAGE_TEST_ENCODER").map_err(|_| "Missing pack")?;
+        let pin =
+            std::env::var("DOCUSAGE_TEST_ENCODER_SHA256").map_err(|_| "Missing reviewed digest")?;
+        let mut hasher = Sha256::new();
+        std::io::copy(
+            &mut std::fs::File::open(&path).map_err(|e| e.to_string())?,
+            &mut hasher,
+        )
+        .map_err(|e| e.to_string())?;
+        let hash = hex::encode(hasher.finalize());
+        if hash != pin {
+            return Err("Encoder checksum mismatch".into());
+        }
+        let reference =
+            std::env::var("DOCUSAGE_TEST_REFERENCE").map_err(|_| "Missing reference")?;
+        let examples: Vec<(String, bool, Vec<f32>)> =
+            serde_json::from_slice(&std::fs::read(reference).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if !examples.iter().any(|r| r.1) || !examples.iter().any(|r| !r.1) {
+            return Err("Require query and document references".into());
+        }
+        let backend = LlamaBackend::init().map_err(|e| e.to_string())?;
+        let model = LlamaModel::load_from_file(
+            &backend,
+            &path,
+            &LlamaModelParams::default().with_n_gpu_layers(0),
+        )
+        .map_err(|e| e.to_string())?;
+        for (text, query, gold) in examples {
+            let text = if query {
+                format!("{PREFIX}{text}")
+            } else {
+                text
+            };
+            let tokens = model.vocab().tokenize(text.as_bytes(), true, false);
+            if tokens.is_empty() || tokens.len() > 512 {
+                return Err("Invalid input length".into());
+            }
+            let mut batch = LlamaBatch::new(512, 1);
+            batch
+                .add_sequence(&tokens, 0, true)
+                .map_err(|e| e.to_string())?;
+            let params = LlamaContextParams::default()
+                .with_n_ctx(std::num::NonZeroU32::new(512))
+                .with_n_batch(512)
+                .with_embeddings(true)
+                .with_pooling_type(LlamaPoolingType::Cls);
+            let mut ctx = model
+                .new_context(&backend, params)
+                .map_err(|e| e.to_string())?;
+            ctx.encode(&mut batch).map_err(|e| e.to_string())?;
+            let vector = normalize(ctx.embeddings_seq_ith(0).map_err(|e| e.to_string())?)?;
+            let similarity = vector
                 .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-            if vec.is_empty() {
-                return Err("Received empty Ollama embedding vector.".into());
+                .zip(normalize(&gold)?)
+                .map(|(a, b)| a * b)
+                .sum::<f32>();
+            if similarity < 0.999 {
+                return Err("Reference parity failed".into());
             }
-            all_vectors.push(vec);
         }
+        Ok(())
     }
-
-    if all_vectors.len() != texts.len() {
-        return Err("Ollama embedding count mismatch.".into());
-    }
-    Ok(EmbeddingBatchResult {
-        model_id: format!("ollama:{model}"),
-        vectors: all_vectors,
-    })
-}
-
-async fn embed_gemini(
-    http: &AiHttpClient,
-    base_url: &str,
-    model: &str,
-    api_key: &str,
-    texts: &[String],
-) -> Result<EmbeddingBatchResult, String> {
-    let clean_model = model.strip_prefix("models/").unwrap_or(model);
-    let url = format!(
-        "{}/models/{}:batchEmbedContents",
-        base_url.trim_end_matches('/'),
-        clean_model
-    );
-
-    let mut all_vectors = Vec::with_capacity(texts.len());
-    for batch in texts.chunks(64) {
-        let requests: Vec<Value> = batch
-            .iter()
-            .map(|text| {
-                serde_json::json!({
-                    "model": format!("models/{clean_model}"),
-                    "content": { "parts": [{ "text": text }] }
-                })
-            })
-            .collect();
-        let body = serde_json::json!({ "requests": requests });
-        let resp = http
-            .api_client
-            .post(&url)
-            .header(CONTENT_TYPE, "application/json")
-            .header("x-goog-api-key", api_key.trim())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| redact_secret(&format!("Gemini embed failed: {}", e.without_url()), api_key))?;
-        if !resp.status().is_success() {
-            return Err(format!("Gemini embed returned HTTP {}", resp.status()));
-        }
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid Gemini embed JSON: {e}"))?;
-        let embeddings = json["embeddings"]
-            .as_array()
-            .ok_or_else(|| "Gemini batchEmbedContents missing embeddings array.".to_string())?;
-        for item in embeddings {
-            let vec: Vec<f32> = item["values"]
-                .as_array()
-                .ok_or_else(|| "Gemini embedding item missing values.".to_string())?
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-            if vec.is_empty() {
-                return Err("Received empty Gemini embedding vector.".into());
-            }
-            all_vectors.push(vec);
-        }
-    }
-
-    if all_vectors.len() != texts.len() {
-        return Err("Gemini embedding count mismatch.".into());
-    }
-    Ok(EmbeddingBatchResult {
-        model_id: format!("gemini:{clean_model}"),
-        vectors: all_vectors,
-    })
 }
