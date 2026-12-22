@@ -178,6 +178,11 @@ jobs:
               'windows-x86_64-msi' = $msiEntry
             }
           }
+          $publicKey = (Get-Content DocuSage/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
+          foreach ($item in $assets) {
+            $entry = if ($item.Name -eq $nsis.Name) { $nsisEntry } else { $msiEntry }
+            ./.github/scripts/verify-update.ps1 -TargetDir DocuSage/src-tauri/target/release -PublicKey $publicKey -Version $manifest.version -BaseUrl $base -Artifact $item.FullName -ArtifactUrl $entry.url -Signature $entry.signature
+          }
           $latestJson = Join-Path $env:RUNNER_TEMP 'latest.json'
           $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $latestJson -Encoding utf8NoBOM
           $assets += @(Get-Item "$($nsis.FullName).sig", "$($msi.FullName).sig", $latestJson)
