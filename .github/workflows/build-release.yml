@@ -87,7 +87,7 @@ jobs:
         run: cargo test --locked --release --lib --features tauri/custom-protocol --config profile.release.lto=false
       - name: Verify real Windows GGUF load, generation, and corrupt-file handling
         env:
-          DOCUSAGE_TEST_GGUF_SHA256: ${{ vars.DOCUSAGE_TEST_GGUF_SHA256 }}
+          DOCUSAGE_TEST_GGUF_SHA256: ${{ vars.DOCUSAGE_TEST_GGUF_SHA256 || '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

@@ -21,7 +21,7 @@ Connected: review before sending, offline-only mode, find in files, passage read
 ## Needs owner
 
 - Production signing custody, recovery, release approval and repository licence. Manual downloads only until qualified.
-- Set repository variable DOCUSAGE_TEST_GGUF_SHA256 to the reviewed SHA-256 of Qwen 2.5 1.5B Instruct Q4_K_M for live Windows dispatch and release checks. A missing pin stops the live test before download. Reviewed English encoder, redistribution permission, digest and reference vectors for Phase 4.
+- The live model test is pinned in the workflows to the SHA-256 that the Qwen repository on Hugging Face publishes for Qwen 2.5 1.5B Instruct Q4_K_M. Set the repository variable DOCUSAGE_TEST_GGUF_SHA256 to override it. Reviewed English encoder, redistribution permission, digest and reference vectors for Phase 4.
 - Confirm OCR demand and supply reviewed PDFium helper, Tesseract, English data, redistribution terms and representative scan fixtures for Phase 6.
 - Reference machines, independent reviewers and any paid provider credentials for live qualification. Synthetic tests use no real user documents or keys.
 
