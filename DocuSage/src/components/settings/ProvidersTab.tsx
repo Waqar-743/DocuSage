@@ -22,6 +22,8 @@ import {
 } from '../../lib/catalog';
 import { THEMES } from '../../lib/themes';
 import { useProviderStore } from '../../stores/useProviderStore';
+import { useDocumentStore } from '../../stores/useDocumentStore';
+import { Switch, useTheme } from '../common/ui';
 import { useUiStore } from '../../stores/useUiStore';
 import type { AiProviderConfig, AiProviderKind, ProviderVerificationStatus } from '../../types';
 
@@ -165,6 +167,28 @@ function StatusBadge({ status, isDark }: { status: ProviderVerificationStatus; i
   }
 }
 
+/** Turns every outside connection off, including services on this computer. */
+const OfflineOnlySwitch: React.FC = () => {
+  const theme = useTheme();
+  const mode = useDocumentStore((s) => s.networkMode);
+  const setNetworkMode = useDocumentStore((s) => s.setNetworkMode);
+  const pushToast = useUiStore((s) => s.pushToast);
+  return (
+    <div className={`rounded-lg border px-4 ${theme.border} ${theme.surfaceBg}`}>
+      <Switch
+        checked={mode === 'strictOffline'}
+        onChange={(on) =>
+          void setNetworkMode(on ? 'strictOffline' : 'localContent').catch((err) =>
+            pushToast('error', `Couldn’t change offline-only mode: ${String(err)}`),
+          )
+        }
+        label="Offline-only mode"
+        description="Only the built-in offline model works. Blocks online services, Ollama and LM Studio, model downloads, links and update checks."
+      />
+    </div>
+  );
+};
+
 export const ProvidersTab: React.FC = () => {
   const theme = useUiStore((s) => THEMES[s.theme]);
   const highlightedProviderKind = useUiStore((s) => s.highlightedProviderKind);
@@ -271,6 +295,7 @@ export const ProvidersTab: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
+      <OfflineOnlySwitch />
 
       <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] ${theme.surfaceBg} ${theme.border}`}>
         <ShieldCheck className={`w-4 h-4 shrink-0 ${secureStorageAvailable ? theme.accentText : 'text-amber-400'}`} />
