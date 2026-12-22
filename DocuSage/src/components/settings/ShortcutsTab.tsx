@@ -1,124 +1,71 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Save } from 'lucide-react';
-import * as api from '../../lib/api';
-import { THEMES } from '../../lib/themes';
 import { useUiStore } from '../../stores/useUiStore';
 import type { AssistantSettings } from '../../types';
+import { Switch, useTheme } from '../common/ui';
 
+/** Window and startup behaviour. Switches apply at once; the hotkey is saved explicitly. */
 export const ShortcutsTab: React.FC = () => {
-  const theme = useUiStore((s) => THEMES[s.theme]);
+  const theme = useTheme();
   const settings = useUiStore((s) => s.assistantSettings);
   const autostartEnabled = useUiStore((s) => s.autostartEnabled);
   const saveAssistantSettings = useUiStore((s) => s.saveAssistantSettings);
   const setAutostart = useUiStore((s) => s.setAutostart);
-  const pushToast = useUiStore((s) => s.pushToast);
 
-  const [draft, setDraft] = useState<AssistantSettings>(settings);
-  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const [shortcut, setShortcut] = useState(settings.globalShortcut);
+  useEffect(() => setShortcut(settings.globalShortcut), [settings.globalShortcut]);
 
-  useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
-
-  const handleCheckUpdates = async () => {
-    try {
-      const msg = await api.checkForUpdates();
-      setUpdateMsg(msg);
-      pushToast('info', msg);
-    } catch (err) {
-      pushToast('error', String(err));
-    }
-  };
+  const apply = (patch: Partial<AssistantSettings>) => void saveAssistantSettings({ ...settings, ...patch });
+  const shortcutChanged = shortcut.trim() !== settings.globalShortcut && shortcut.trim().length > 0;
+  const card = `rounded-lg border px-4 ${theme.border} ${theme.surfaceBg}`;
 
   return (
-    <div className="space-y-4 text-xs">
-      <div>
-        <h3 className="text-sm font-semibold">Spotlight Window, Shortcuts & Startup</h3>
-        <p className={theme.textMuted}>
-          Summon Spotlight at your cursor on any monitor, auto-hide on focus loss, and run quietly in the system tray.
+    <div className="max-w-2xl space-y-5">
+      <form
+        className={`${card} py-3`}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (shortcutChanged) apply({ globalShortcut: shortcut.trim() });
+        }}
+      >
+        <label htmlFor="ds-hotkey" className="block text-[13px] font-medium">
+          Spotlight hotkey
+        </label>
+        <p className={`text-xs mt-0.5 mb-2 ${theme.textMuted}`}>
+          Press it anywhere in Windows to open DocuSage next to your cursor. For example Alt+Space, Ctrl+Space or Ctrl+Shift+K.
         </p>
-      </div>
+        <div className="flex gap-2">
+          <input
+            id="ds-hotkey"
+            value={shortcut}
+            onChange={(e) => setShortcut(e.target.value)}
+            placeholder="Alt+Space"
+            className={`flex-1 min-w-0 h-8 rounded-md border px-2.5 text-[13px] font-mono ${theme.inputBg} ${theme.border}`}
+          />
+          <button type="submit" disabled={!shortcutChanged} className={`h-8 px-3.5 rounded-md text-[13px] font-medium disabled:opacity-45 ${theme.accent}`}>
+            Save hotkey
+          </button>
+        </div>
+      </form>
 
-      <label className={`block rounded-xl border p-3 space-y-1.5 ${theme.surfaceBg} ${theme.border}`}>
-        <span className="font-medium">Global Summon Shortcut</span>
-        <input
-          value={draft.globalShortcut}
-          onChange={(e) => setDraft({ ...draft, globalShortcut: e.target.value })}
-          placeholder="Alt+Space"
-          className={`w-full rounded-lg border px-2.5 py-1.5 font-mono ${theme.inputBg} ${theme.border}`}
+      <div className={`${card} ds-divide`}>
+        <Switch
+          checked={autostartEnabled}
+          onChange={(on) => void setAutostart(on)}
+          label="Start with Windows"
+          description="Opens quietly in the tray when you sign in, so the hotkey works straight away."
         />
-        <span className={`text-[10.5px] block ${theme.textMuted}`}>
-          Examples: Alt+Space, Ctrl+Space, Ctrl+Shift+K
-        </span>
-      </label>
-
-      <div className="space-y-2">
-        <label className={`flex items-center justify-between gap-3 p-3 rounded-xl border ${theme.surfaceBg} ${theme.border}`}>
-          <div>
-            <div className="font-medium">Start DocuSage at Login (--hidden)</div>
-            <div className={`text-[11px] ${theme.textMuted}`}>
-              Launch silently to the system tray using native OS autostart.
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={autostartEnabled}
-            onChange={(e) => void setAutostart(e.target.checked)}
-            className="w-4 h-4 accent-emerald-500"
-          />
-        </label>
-
-        <label className={`flex items-center justify-between gap-3 p-3 rounded-xl border ${theme.surfaceBg} ${theme.border}`}>
-          <div>
-            <div className="font-medium">Auto-hide Spotlight on Focus Loss</div>
-            <div className={`text-[11px] ${theme.textMuted}`}>
-              Dismiss Spotlight when clicking outside (pauses automatically when Pinned, picking files, or editing Settings).
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={draft.autoHideOnBlur}
-            onChange={(e) => setDraft({ ...draft, autoHideOnBlur: e.target.checked })}
-            className="w-4 h-4 accent-emerald-500"
-          />
-        </label>
-
-        <label className={`flex items-center justify-between gap-3 p-3 rounded-xl border ${theme.surfaceBg} ${theme.border}`}>
-          <div>
-            <div className="font-medium">Hide to Tray on Close</div>
-            <div className={`text-[11px] ${theme.textMuted}`}>
-              Keep DocuSage ready in the background when closing the window.
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={draft.hideOnClose}
-            onChange={(e) => setDraft({ ...draft, hideOnClose: e.target.checked })}
-            className="w-4 h-4 accent-emerald-500"
-          />
-        </label>
-      </div>
-
-      {updateMsg && <p className={`text-[11.5px] font-medium ${theme.accentText}`}>{updateMsg}</p>}
-
-      <div className="flex items-center justify-between pt-2">
-        <button
-          type="button"
-          onClick={() => void handleCheckUpdates()}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border ${theme.border} ${theme.hoverBg}`}
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Check for Updates</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void saveAssistantSettings(draft)}
-          className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium ${theme.accent}`}
-        >
-          <Save className="w-3.5 h-3.5" />
-          <span>Save Window Settings</span>
-        </button>
+        <Switch
+          checked={settings.autoHideOnBlur}
+          onChange={(on) => apply({ autoHideOnBlur: on })}
+          label="Hide Spotlight when you click elsewhere"
+          description="Not while it is pinned, a file picker is open, or Settings is open."
+        />
+        <Switch
+          checked={settings.hideOnClose}
+          onChange={(on) => apply({ hideOnClose: on })}
+          label="Keep running in the tray when closed"
+          description="Closing the window hides it instead of quitting. Quit from the tray icon."
+        />
       </div>
     </div>
   );
