@@ -435,6 +435,7 @@ pub fn delete_ai_provider_config(app: AppHandle, provider_id: String) -> Result<
         return Err("The local provider cannot be deleted.".to_string());
     }
     let mut store = read_store(&app);
+    app.state::<AppState>().invalidate_plans();
     store.providers.retain(|p| p.id != provider_id);
     if store.active_provider_id == provider_id {
         store.active_provider_id = LOCAL_PROVIDER_ID.to_string();
@@ -503,6 +504,9 @@ pub async fn test_ai_provider_connection(
         });
     }
 
+    if !config.enabled {
+        return Err("Provider disabled".into());
+    }
     state.online()?;
     let api_key = match api_key_for(&config) {
         Ok(key) => key,
@@ -567,6 +571,9 @@ pub async fn fetch_ai_provider_models(
             .collect());
     }
 
+    if !config.enabled {
+        return Err("Provider disabled".into());
+    }
     state.online()?;
     let api_key = api_key_for(&config)?;
     fetch_provider_models(&state.http, &config, &api_key).await

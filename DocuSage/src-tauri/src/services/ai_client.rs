@@ -362,11 +362,12 @@ pub async fn stream_chat_completion(
     };
 
     let response = tokio::select! {
-        res = response_fut => res.map_err(|e| redact_secret(&format!("Provider request failed: {}", e.without_url()), api_key))?,
+        biased;
         _ = cancel_token.cancelled() => {
             emit_done(app, request_id);
             return Ok((String::new(), true));
         }
+        res = response_fut => res.map_err(|e| redact_secret(&format!("Provider request failed: {}", e.without_url()), api_key))?,
     };
 
     let status = response.status();

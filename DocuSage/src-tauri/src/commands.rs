@@ -114,6 +114,7 @@ pub struct ChatPlan {
     telemetry: ContextTelemetry,
 }
 pub struct Pending {
+    generation: u64,
     req: ChatSendRequest,
     fingerprint: Vec<u8>,
     until: std::time::Instant,
@@ -174,6 +175,7 @@ pub async fn prepare_chat(
     state.online()?;
     let handle = state.register_request(&req.request_id)?;
     let provider = resolve_provider(&app, req.provider_id.as_deref())?;
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
     let destination = effective_base_url(&provider, None)?;
     let model = effective_model(&provider, req.model_override.as_deref())?;
     crate::services::context_budget::compact(&mut req.history, 6000);
@@ -188,6 +190,7 @@ pub async fn prepare_chat(
     plans.insert(
         plan_id.clone(),
         Pending {
+            generation,
             fingerprint: fingerprint(&provider, &req, &prepared)?,
             req: req.clone(),
             until: std::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -250,7 +253,8 @@ async fn execute(
     let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local)=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
     if let Some((plan, full)) = approval {
         state.online()?;
-        if plan.until <= std::time::Instant::now()
+        if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+            || plan.until <= std::time::Instant::now()
             || plan.fingerprint != fingerprint(&provider, &req, &prepared)?
             || (!full
                 && prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full)
@@ -838,6 +842,9 @@ const CATALOG: &[(&str, &str)] = &[
 ];
 
 fn owned_file(root: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    if !root.symlink_metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Err("Managed directory must not be a link".into());
+    }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file()
@@ -934,8 +941,15 @@ pub async fn download_model(
     tokio::fs::create_dir_all(&models_dir)
         .await
         .map_err(|e| e.to_string())?;
+    if !models_dir
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err("Invalid managed directory".into());
+    }
     let dest = models_dir.join(&filename);
-    if dest.exists() {
+    if dest.symlink_metadata().is_ok() {
         owned_file(&models_dir, &dest)?;
         if compute_file_sha256(dest.clone()).await? != expected_hash {
             return Err("Existing model checksum mismatch".into());
@@ -968,7 +982,7 @@ pub async fn download_model(
                 return Ok(dest.to_string_lossy().into_owned());
             }
         }
-        let _ = tokio::fs::remove_file(&dest).await;
+        return Err("Unable to verify existing file".into());
     }
 
     let partial = models_dir.join(format!("{filename}.part"));
@@ -987,10 +1001,12 @@ pub async fn download_model(
         if existing_bytes > 0 {
             req = req.header("Range", format!("bytes={existing_bytes}-"));
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| format!("Download request failed: {}", e.without_url()))?;
+        state.online()?;
+        let response=tokio::select!{
+            biased;
+            _=cancel_token.cancelled()=>return Err("Cancelled".into()),
+            response=req.send()=>response.map_err(|e|format!("Download request failed: {}",e.without_url()))?
+        };
 
         let status = response.status().as_u16();
         let expected_hash = Some(expected_hash);
@@ -1177,6 +1193,7 @@ pub async fn download_model(
             }
         }
 
+        if cancel_token.is_cancelled(){return Err("Cancelled".into())}
         tokio::fs::rename(&partial, &dest)
             .await
             .map_err(|e| e.to_string())?;
@@ -1533,6 +1550,19 @@ pub fn save_rag_config(
 mod tests {
     use super::*;
 
+    #[test]
+    fn owned_files_never_authorize_siblings() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let managed = root.join("models");
+        std::fs::create_dir_all(&managed).unwrap();
+        for name in ["model.gguf", "model.gguf.part"] {
+            std::fs::write(managed.join(name), "GGUF").unwrap();
+            std::fs::write(root.join(name), "GGUF").unwrap();
+            assert!(owned_file(&managed, &managed.join(name)).is_ok());
+            assert!(owned_file(&managed, &root.join(name)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn concurrent_request_registration_and_cancellation_work() {
         let state = AppState::new(PathBuf::new());

@@ -79,6 +79,7 @@ impl RagConfig {
 
 /// Global application state shared across all Tauri commands.
 pub struct AppState {
+    pub generation: std::sync::atomic::AtomicU64,
     pub plans: Mutex<HashMap<String, crate::commands::Pending>>,
     pub imports: tokio::sync::Mutex<()>,
 
@@ -111,10 +112,13 @@ impl AppState {
         }
     }
     pub fn invalidate_plans(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.plans.lock().unwrap().clear();
     }
     pub fn new(model_path: PathBuf) -> Self {
         Self {
+            generation: 0.into(),
             plans: Mutex::default(),
             imports: tokio::sync::Mutex::new(()),
 
