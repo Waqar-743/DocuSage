@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { BookOpenText, FileText, X } from 'lucide-react';
+import { pageList, passageLocation } from '../../lib/explain';
 import { useChatStore } from '../../stores/useChatStore';
 import { useUiStore } from '../../stores/useUiStore';
 import type { ContextTelemetry } from '../../types';
@@ -39,9 +40,16 @@ export const SourcesPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false 
     el?.focus({ preventScroll: true });
   }, [open, focusIndex, telemetry?.requestId]);
 
-  if (!open) return null;
-
+  const setReaderId = useUiStore((s) => s.setReaderId);
   const wholeFile = telemetry?.mode === 'full' || telemetry?.mode === 'truncated';
+  // Newer answers say which passages were really quoted; list those first.
+  const graded = Boolean(telemetry?.citations.some((c) => c.alias));
+  const ordered = (telemetry?.citations ?? [])
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => Number(Boolean(b.c.cited)) - Number(Boolean(a.c.cited)));
+  const partial = [...new Set((telemetry?.scope ?? []).flatMap((d) => d.partialPages))].sort((a, b) => a - b);
+
+  if (!open) return null;
 
   return (
     <aside
@@ -79,11 +87,25 @@ export const SourcesPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false 
                 : `${telemetry.citations.length} passage${telemetry.citations.length === 1 ? ' was' : 's were'} given to the model with your question.`}
             </p>
 
+            {!wholeFile && telemetry.scope?.some((d) => d.fullText) && (
+              <p className={`-mt-2 mb-4 text-xs leading-relaxed ${theme.textMuted}`}>At least one file was short enough to be given in full.</p>
+            )}
+            {partial.length > 0 && (
+              <p className={`-mt-2 mb-4 text-xs leading-relaxed ${theme.textMuted}`}>
+                Little or no text could be read on {pageList(partial)}, so the answer may miss something. These are often scans: run text recognition on the file, then add the new copy.
+              </p>
+            )}
+            {Boolean(telemetry.invalidAliases?.length) && (
+              <p className={`-mt-2 mb-4 text-xs leading-relaxed ${theme.textMuted}`}>
+                The answer refers to {telemetry.invalidAliases!.join(', ')}, which does not match any passage. Treat that part with care.
+              </p>
+            )}
+
             {telemetry.citations.length === 0 ? (
               <p className={`text-[13px] ${theme.textMuted}`}>No passages matched this question.</p>
             ) : (
               <ol className="space-y-5">
-                {telemetry.citations.map((c, i) => (
+                {ordered.map(({ c, i }) => (
                   <li
                     key={`${c.sourcePath}-${c.chunkIndex}-${i}`}
                     data-passage={i}
@@ -96,17 +118,28 @@ export const SourcesPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false 
                         <span className="truncate">{c.documentName}</span>
                       </span>
                       <span className={`text-[11.5px] shrink-0 ${theme.textMuted}`}>
-                        {wholeFile ? 'Whole file' : `Section ${c.chunkIndex + 1}`}
+                        {(c.evidence && passageLocation(c.evidence)) || (wholeFile ? 'Whole file' : `Section ${c.chunkIndex + 1}`)}
                       </span>
                     </div>
-                    <blockquote
-                      className={`ds-passage border-l-2 pl-3 pr-1 py-1.5 text-[13.5px] whitespace-pre-wrap ${theme.marker} ${
-                        focusIndex === i ? 'ring-1 ring-current/30 rounded-r-md' : ''
-                      }`}
-                    >
-                      {c.snippet}
-                    </blockquote>
-                    {!wholeFile && <div className={`mt-1 text-[11.5px] ${theme.textMuted}`}>{MATCH_LABEL[c.matchSource]}</div>}
+                    {c.evidence?.text || c.snippet ? (
+                      <blockquote
+                        className={`ds-passage border-l-2 pl-3 pr-1 py-1.5 text-[13.5px] whitespace-pre-wrap ${theme.marker} ${
+                          focusIndex === i ? 'ring-1 ring-current/30 rounded-r-md' : ''
+                        }`}
+                      >
+                        {c.evidence?.text ?? c.snippet}
+                      </blockquote>
+                    ) : (
+                      <p className={`text-xs leading-relaxed ${theme.textMuted}`}>Its text was not kept, because the answer did not quote it.</p>
+                    )}
+                    <div className={`mt-1 flex items-center justify-between gap-2 text-[11.5px] ${theme.textMuted}`}>
+                      <span>{graded ? (c.cited ? 'Quoted in the answer' : 'Given to the model, not quoted') : wholeFile ? '' : MATCH_LABEL[c.matchSource]}</span>
+                      {c.evidence && (
+                        <button type="button" onClick={() => setReaderId(c.evidence!.id)} className="hover:underline">
+                          Read around it
+                        </button>
+                      )}
+                    </div>
                   </li>
                 ))}
               </ol>
