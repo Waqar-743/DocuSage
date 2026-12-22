@@ -203,7 +203,9 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       });
       useUiStore.getState().pushToast(
         'success',
-        `Indexed ${res.fileName} (${res.chunkCount} chunks · ${res.hasEmbeddings ? 'Hybrid Vector + FTS5' : 'FTS5 Offline'})`,
+        res.partialPages?.length
+          ? `${res.fileName} is ready, but some pages have little or no text.`
+          : `${res.fileName} is ready.`,
       );
       return doc;
     } catch (err) {
@@ -214,7 +216,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       });
       const cancelled = /Cancelled/.test(String(err));
       report({...get().indexJobs[filePath],stage:cancelled ? 'cancelled' : 'failed',error:String(err)});
-      if (!cancelled) useUiStore.getState().pushToast('error', `Ingest failed: ${String(err)}`);
+      if (!cancelled) useUiStore.getState().pushToast('error', `Couldn’t read ${filePath.split(/[\\/]/).pop()}: ${String(err).replace(/^Error:\s*/, '')}`);
       return null;
     }
   },
@@ -260,9 +262,9 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));
       try { localStorage.setItem(setsKey, JSON.stringify(sourceSets)); }
       catch { window.dispatchEvent(new Event('docusage-storage-error')); }
-      useUiStore.getState().pushToast('info', 'Removed document from local SQLite index.');
+      useUiStore.getState().pushToast('info', 'File removed from DocuSage.');
     } catch (err) {
-      useUiStore.getState().pushToast('error', `Failed to remove document: ${String(err)}`);
+      useUiStore.getState().pushToast('error', `Couldn’t remove the file: ${String(err)}`);
     }
   },
 
