@@ -129,6 +129,11 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         networkMode, documents: Array.isArray(docs) ? docs : [],
         allowedExtensions: Array.isArray(exts) && exts.length > 0 ? exts : [...api.DEFAULT_ALLOWED_EXTENSIONS],
       });
+      const key = 'docusage:lexical-notice:v3';
+      if (!localStorage.getItem(key) && await api.legacyEmbeddingMode()) {
+        useUiStore.getState().pushToast('info', 'Keyword search ready. Earlier embedding settings are disabled. Import and search stay local.');
+        localStorage.setItem(key, 'shown');
+      }
     } catch {
       // Safe fallback
     }

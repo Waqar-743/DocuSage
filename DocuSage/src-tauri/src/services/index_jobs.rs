@@ -1,4 +1,5 @@
 use super::document_pipeline::{estimate_tokens, strip_html_to_text, validate_document_path};
+use super::metrics::Timer;
 use super::vector_store::ChunkInput;
 use crate::state::RagConfig;
 use serde::{Deserialize, Serialize};
@@ -63,10 +64,15 @@ impl Publication {
         mut progress: impl FnMut(u32, u32) -> Result<(), String>,
     ) -> Result<Self, String> {
         progress(0, 0)?;
+        let validate = Timer::start("validate");
         cfg.validate()?;
         let (file, _, _) = validate_document_path(path)?;
+        drop(validate);
+        let read = Timer::start("readHash");
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
         let digest = hex::encode(Sha256::digest(&bytes));
+        drop(read);
+        let _parse = Timer::start("parseIncludingChunk");
         let revision = format!("v3-{}-{}-{digest}", cfg.chunk_size, cfg.chunk_overlap);
         let mut result = Self {
             revision,
@@ -137,6 +143,7 @@ impl Publication {
 
     // Byte offsets are relative to the extracted page, or to the UTF-8 text for non-PDF sources.
     fn add(&mut self, text: &str, page: Option<u32>, cfg: &RagConfig) {
+        let _chunk = Timer::start("chunkBlock");
         self.chars += text.chars().count();
         let mut start = 0;
         let mut line = 1;

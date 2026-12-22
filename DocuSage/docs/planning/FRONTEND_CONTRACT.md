@@ -1,6 +1,11 @@
 # Desktop v3 interface
 
-All new entries below are **proposed** until marked implemented. Keep existing exports. Types live in src/types/index.ts, async calls in src/lib/api.ts. Store methods are on useDocumentStore (documents) or useChatStore (chat). Show pending state until resolution, handle rejected promises, preserve drafts, and never fall back to general chat on a source error. Browser calls simulate data only.
+Implemented means the native command or store and browser preview are available. UI wiring and release qualification are tracked separately in PROGRESS.md. Keep existing exports. Types live in src/types/index.ts, async calls in src/lib/api.ts. Store methods are on useDocumentStore (documents) or useChatStore (chat). Show pending state until resolution, handle rejected promises, preserve drafts, and never fall back to general chat on a source error. Browser calls simulate data only.
+
+## Local diagnostics and upgrade notice (implemented)
+
+- Start desktop with DOCUSAGE_LOCAL_METRICS=1 to collect bounded in-memory timings. api.localMetrics() returns a record keyed by stage, with count, medianUs and p95Us for up to 256 samples each. Disabled or browser preview returns an empty record. Worker timings are independent durations. There is no upload. Set localStorage key docusage:local-metrics to true for submit and first paint opportunity marks, measured as docusage:submit-to-paint. The frontend owner should mark first editable focus in App.
+- api.legacyEmbeddingMode() returns a prior embedding backend or null, never the endpoint or key. Document hydration displays the one-time keyword notice. Browser preview returns null. For simulated remote sends save an enabled profile and import fixture files first. Missing sources and unknown profiles now reject. Browser external links are simulated.
 
 ## Privacy and deletion (implemented)
 

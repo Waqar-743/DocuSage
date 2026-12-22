@@ -67,6 +67,8 @@ enum WorkerEvent {
         text: String,
     },
     Done {
+        render_us: u64,
+        prefill_us: u64,
         reply: String,
         stopped: bool,
         generated_tokens: usize,
@@ -235,6 +237,8 @@ pub fn run_worker_from_env() -> i32 {
                                 emit_event(
                                     &mut lock,
                                     &WorkerEvent::Done {
+                                        render_us: output.render_us,
+                                        prefill_us: output.prefill_us,
                                         reply: output.reply,
                                         stopped: output.stopped,
                                         generated_tokens: output.generated_tokens,
@@ -587,6 +591,7 @@ impl SupervisedWorker {
         })
         .await?;
 
+        let mut first = Some(std::time::Instant::now());
         let mut cancel_deadline = None;
         loop {
             let line_res = if let Some(deadline) = cancel_deadline {
@@ -624,14 +629,25 @@ impl SupervisedWorker {
             match line_res {
                 Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
                     Ok(WorkerEvent::Token { text }) => {
+                        if !text.is_empty() && !cancel.is_cancelled() {
+                            if let Some(start) = first.take() {
+                                super::metrics::record("workerFirstToken",start.elapsed().as_micros() as u64);
+                            }
+                        }
                         if !cancel.is_cancelled(){on_token(&text);}
                     }
                     Ok(WorkerEvent::Done {
+                        render_us,
+                        prefill_us,
                         reply,
                         stopped,
                         generated_tokens,
                         duration_ms,
                     }) => {
+                        if !stopped && !cancel.is_cancelled() {
+                            super::metrics::record("workerRender",render_us);
+                            super::metrics::record("workerPrefill",prefill_us);
+                        }
                         return Ok(WorkerGenerateOutcome {
                             reply,
                             stopped: stopped || cancel.is_cancelled(),

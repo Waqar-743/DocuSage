@@ -119,6 +119,8 @@ pub struct GenerationRequest {
 }
 
 pub struct GenerationOutput {
+    pub render_us: u64,
+    pub prefill_us: u64,
     pub reply: String,
     pub stopped: bool,
     pub generated_tokens: usize,
@@ -676,11 +678,15 @@ impl LoadedModel {
         mut on_token: impl FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         let max_tokens = (request.max_tokens.max(16) as usize).min(self.context_length / 2);
+        let rendering = Instant::now();
         let prompt = self.fit_prompt(request, max_tokens)?;
+        let render_us = rendering.elapsed().as_micros() as u64;
 
         let started = Instant::now();
         if !self.ingest(&prompt, cancel)? {
             return Ok(GenerationOutput {
+                render_us,
+                prefill_us: started.elapsed().as_micros() as u64,
                 reply: String::new(),
                 stopped: true,
                 generated_tokens: 0,
@@ -688,6 +694,7 @@ impl LoadedModel {
             });
         }
 
+        let prefill_us = started.elapsed().as_micros() as u64;
         let mut sampler = self.sampler(request);
         let mut batch = LlamaBatch::new(1, 1);
         let mut assembler = Utf8Assembler::default();
@@ -770,6 +777,8 @@ impl LoadedModel {
         deliver(&mut chunks, &mut full_reply);
 
         Ok(GenerationOutput {
+            render_us,
+            prefill_us,
             reply: full_reply.trim().to_string(),
             stopped,
             generated_tokens: generated.len(),

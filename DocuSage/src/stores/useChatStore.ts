@@ -151,6 +151,23 @@ const scheduleFrame: (cb: () => void) => number =
 type Decision = 'send' | 'cancel' | 'exclude';
 const reviews = new Map<string, (decision: Decision) => void>();
 const stopped = new Set<string>();
+const awaitingPaint = new Set<string>();
+
+function markFirstPaint(id:string) {
+  if (!awaitingPaint.delete(id)) return;
+  scheduleFrame(() => scheduleFrame(() => {
+    const start = 'docusage:submit:' + id;
+    const end = 'docusage:paint:' + id;
+    performance.mark(end);
+    if (performance.getEntriesByName(start).length) {
+      performance.measure('docusage:submit-to-paint', start, end);
+      if (performance.getEntriesByName('docusage:submit-to-paint').length > 256)
+        performance.clearMeasures('docusage:submit-to-paint');
+    }
+    performance.clearMarks(start);
+    performance.clearMarks(end);
+  }));
+}
 
 async function stopRequest(id: string) {
   const plan = useChatStore.getState().pendingPlans.find(p => p.requestId === id);
@@ -535,6 +552,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       (provider?.provider === 'local' ? providerState.connectedModel ?? 'GGUF' : provider?.model ?? undefined);
 
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (localStorage.getItem('docusage:local-metrics') === 'true') {
+      performance.mark('docusage:submit:' + requestId);
+      awaitingPaint.add(requestId);
+    }
     const userMsg: ChatMessageItem = {
       id: `user-${Date.now()}`,
       sender: 'user',
@@ -594,6 +615,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
 
       useDocumentStore.getState().recordTelemetry(response.telemetry);
+      if (response.reply.trim() && !response.stopped) markFirstPaint(requestId);
       set((s) => {
         const nextStreams = { ...s.activeStreams };
         delete nextStreams[requestId];
@@ -656,6 +678,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
       syncPersist(get());
+    } finally {
+      if (awaitingPaint.delete(requestId)) performance.clearMarks('docusage:submit:' + requestId);
     }
   },
 
@@ -888,6 +912,7 @@ function applyStreamChunk(requestId: string, token: string, done: boolean) {
   const meta = get().activeStreams[requestId];
   if (!meta || stopped.has(requestId)) return;
 
+  if (token.trim()) markFirstPaint(requestId);
   if (meta.kind === 'compare') {
     set((s) => ({
       compareResults: s.compareResults.map((col) =>

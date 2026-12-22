@@ -202,6 +202,8 @@ pub fn run() {
         })
         .on_window_event(assistant::handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            services::metrics::local_metrics,
+            commands::legacy_embedding_mode,
             assistant::get_assistant_status,
             assistant::save_assistant_settings,
             assistant::set_assistant_pinned,

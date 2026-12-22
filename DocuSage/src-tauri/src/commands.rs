@@ -11,6 +11,7 @@ use crate::services::ai_client::{stream_chat_completion, ChatMessage};
 use crate::services::context_engine::{prepare_context, resolve_vector_db_path, ContextTelemetry};
 use crate::services::document_pipeline::{canonical_source, ALLOWED_EXTENSIONS};
 use crate::services::index_jobs::{Evidence, Publication};
+use crate::services::metrics::Timer;
 use crate::services::local_runtime::{
     read_persisted_local_state, write_persisted_local_state, LocalRuntimeStatus,
 };
@@ -285,9 +286,9 @@ async fn execute(
     approval: Option<(Pending, bool)>,
 ) -> Result<ChatSendResponse, String> {
     let handle = state.register_request(&req.request_id)?;
-    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let mut events =
         crate::services::ai_client::ChatEvents::new(&app, &req.request_id, handle.token.clone());
+    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let is_local = provider.provider == AiProviderKind::Local;
     if is_local == approval.is_some() {
         return Err("Provider changed or remote review required".into());
@@ -297,6 +298,7 @@ async fn execute(
         return Err("Cancelled".into());
     }
     if is_local && !state.local_runtime.is_chat_loaded().await {
+        let _timer = Timer::start("workerLoad");
         // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
         let load = tokio::select! {
             result=load_model(app.clone(),state.clone(),None)=>result,
@@ -1593,6 +1595,24 @@ pub fn get_connected_model(state: tauri::State<'_, AppState>) -> Result<Option<S
 }
 
 #[tauri::command]
+pub fn legacy_embedding_mode(app: tauri::AppHandle) -> Result<Option<crate::services::embedding::EmbeddingBackendKind>,String> {
+    use crate::services::embedding::EmbeddingBackendKind;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    for name in ["rag-config.pre-lexical.json", "rag-config.json"] {
+        match std::fs::read(dir.join(name)) {
+            Ok(raw) => {
+                let cfg: RagConfig = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                let kind = cfg.embedding.backend;
+                return Ok((kind != EmbeddingBackendKind::None).then_some(kind));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 pub fn get_rag_config(state: tauri::State<'_, AppState>) -> Result<RagConfig, String> {
     Ok(state
         .rag_config
@@ -1629,6 +1649,7 @@ pub fn save_rag_config(
         .rag_config
         .write()
         .map_err(|e| format!("Lock error: {e}"))? = config;
+    state.invalidate_plans();
     Ok(())
 }
 
@@ -1759,10 +1780,8 @@ pub fn open_external(
 ) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     state.online()?;
-    if reqwest::Url::parse(&url)
-        .map_err(|_| "Invalid URL")?
-        .scheme()
-        != "https"
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid URL")?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some()
     {
         return Err("HTTPS required".into());
     }

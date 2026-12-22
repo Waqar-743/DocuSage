@@ -289,6 +289,7 @@ impl VectorStore {
         )
     }
     pub fn publish(&self, path: &str, name: &str, data: &Publication) -> Result<String, String> {
+        let _timer = super::metrics::Timer::start("publish");
         self.replace(path, name, data.chars, None, &data.chunks, Some(data))
     }
     fn replace(
@@ -488,6 +489,7 @@ impl VectorStore {
         top_k: usize,
         token_budget: usize,
     ) -> Result<HybridSearchResult, String> {
+        let _timer = super::metrics::Timer::start("ranking");
         if top_k == 0 {
             return Ok(HybridSearchResult {
                 chunks: Vec::new(),

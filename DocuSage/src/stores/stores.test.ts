@@ -25,6 +25,12 @@ vi.mock('../lib/api', async (original) => {
   };
 });
 
+async function previewProvider(id:string) {
+  await api.saveAiProviderConfig({id, name:id, provider:'openAi', enabled:true, model:'fixture',
+    baseUrl:'https://preview.invalid/v1', organization:null, project:null, timeoutSecs:30,
+    temperature:0, options:{}, deleteApiKey:false});
+}
+
 describe('DocuSage v2 Stores & Utilities', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -88,6 +94,7 @@ describe('DocuSage v2 Stores & Utilities', () => {
   });
 
   it('runs Model Compare across multiple models concurrently', async () => {
+    await previewProvider('gemini');
     const sending = useChatStore.getState().runCompare('Compare offline vs online', [
       { id: 't1', providerId: 'local', providerName: 'Local GGUF', model: 'llama-3.2-1b' },
       { id: 't2', providerId: 'gemini', providerName: 'Google Gemini', model: 'gemini-2.5-flash' },
@@ -148,9 +155,17 @@ describe('evidence and consent', () => {
   });
 
   it('denies full text without explicit approval and blocks strict offline', async () => {
-    const req = {requestId:'mock', providerId:'remote', history:[], prompt:'test', attachedPaths:['a']};
+    await previewProvider('remote');
+    const req = {requestId:'mock', providerId:'remote', history:[], prompt:'test', attachedPaths:['a.txt']};
+    await expect(api.prepareChat(req)).rejects.toThrow('SourceUnavailable');
+    await api.ingestDocument('a.txt');
     const plan = await api.prepareChat(req);
+    expect(plan.systemPrompt).toContain(plan.telemetry.citations[0].evidence!.text);
+    expect(plan.destination).toBe('https://preview.invalid/v1/chat/completions');
     await expect(api.confirmChat(plan.planId)).rejects.toThrow();
+    const stale = await api.prepareChat(req);
+    await api.deleteDocument('a.txt');
+    await expect(api.confirmChat(stale.planId, true)).rejects.toThrow();
     await api.setNetworkMode('strictOffline');
     await expect(api.prepareChat(req)).rejects.toThrow();
     await api.setNetworkMode('localContent');
@@ -185,6 +200,8 @@ it('pins both comparison sides, exports optional quotes and rejects stale reader
 });
 
 it('rejects external bypass, replaces reviews and cancels on detach', async () => {
+  await previewProvider('remote');
+  await api.ingestDocument('/a');
   const original = await vi.importActual<typeof api>('../lib/api');
   await expect(original.chatSend({requestId:'bypass',providerId:'r',prompt:'p',attachedPaths:[],history:[]})).rejects.toThrow();
   const chat = useChatStore.getState().createChat({attachedDocPaths:['/a']});
@@ -198,6 +215,16 @@ it('rejects external bypass, replaces reviews and cancels on detach', async () =
   await sending;
   expect(useChatStore.getState().pendingPlans).toEqual([]);
   expect(useChatStore.getState().getActiveBranch().messages[1].isError).toBe(true);
+});
+
+it('stops preview search and rejects credentials, unknown providers and non-HTTPS links', async () => {
+  const search = api.searchPassages(['missing'], 'fee', 5, 'cancel');
+  await api.stopChat('cancel');
+  await expect(search).rejects.toThrow('Cancelled');
+  await expect(api.openExternalUrl('http://example.invalid')).rejects.toThrow();
+  await expect(api.openExternalUrl('https://secret@example.invalid')).rejects.toThrow();
+  await expect(api.prepareChat({requestId:'x',providerId:'unknown',prompt:'p',history:[],attachedPaths:[]})).rejects.toThrow();
+  expect(await api.localMetrics()).toEqual({});
 });
 
 it('cancels a paused refresh without replacing the original and allows retry', async () => {
