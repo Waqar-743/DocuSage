@@ -6,6 +6,8 @@ import { useChatStore } from './stores/useChatStore';
 import { useDocumentStore } from './stores/useDocumentStore';
 import { useProviderStore } from './stores/useProviderStore';
 import { useUiStore } from './stores/useUiStore';
+import { isNewerVersion, releaseFrom } from './stores/useUpdateStore';
+import type { ChatPlan } from './types';
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 
@@ -85,6 +87,10 @@ vi.mock('./lib/api', async (original) => {
     getConnectedModel: vi.fn(async () => 'test.gguf'),
     getModelsDir: vi.fn(async () => '/tmp/models'),
     chatSend: vi.fn(),
+    prepareChat: vi.fn(),
+    confirmChat: vi.fn(),
+    checkForUpdates: vi.fn(async () => 'You are using the latest release (3.0.0).'),
+    openExternalUrl: vi.fn(async () => {}),
     stopChat: vi.fn(async () => {}),
     hideAssistantWindow: vi.fn(async () => {}),
     setAssistantFocusGuard: vi.fn(async () => {}),
@@ -145,6 +151,9 @@ beforeEach(() => {
     shortcutsOpen: false,
     compareOpen: false,
     ragDebugOpen: false,
+    filesView: null,
+    readerId: null,
+    removeFilePath: null,
     sidebarTab: 'chats',
     toasts: [],
   });
@@ -236,7 +245,7 @@ test('deleting an indexed document removes it from backend and UI', async () => 
   fireEvent.click(remove);
   // First click only asks for confirmation.
   expect(api.deleteDocument).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Remove: Delete document guide.pdf' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove file' }));
   await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/guide.pdf'));
   expect(screen.queryByText('guide.pdf')).toBeNull();
 });
@@ -264,9 +273,60 @@ test('removing a document detaches it from every chat that used it', async () =>
 
   fireEvent.click(screen.getByRole('tab', { name: /Docs/ }));
   fireEvent.click(await screen.findByRole('button', { name: 'Delete document a.md' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Remove: Delete document a.md' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove file' }));
   await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/a.md'));
   await waitFor(() =>
     expect(useChatStore.getState().chats.every((c) => !c.attachedDocPaths.includes('/tmp/a.md'))).toBe(true),
   );
+});
+
+function plan(requestId: string): ChatPlan {
+  return {
+    planId: 'plan-1',
+    requestId,
+    destination: 'https://api.example.com/v1/chat/completions',
+    model: 'big-model',
+    prompt: 'Is this private?',
+    systemPrompt: 'Use only these passages: the secret passage',
+    history: [],
+    expiresAt: Date.now() + 60_000,
+    telemetry: { requestId, mode: 'full', estimatedTokens: 1, totalChars: 1, documentCount: 1, citations: [] },
+  };
+}
+
+test('an online request is shown in full and only sent after approval', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async (req) => plan(req.requestId));
+  vi.mocked(api.confirmChat).mockResolvedValue({ reply: 'Approved answer', stopped: false, telemetry: plan('x').telemetry });
+  await ready();
+  act(() => void useChatStore.getState().sendMessage('Is this private?', { providerId: 'remote' }));
+
+  const dialog = await screen.findByRole('dialog', { name: 'Review before sending' });
+  expect(dialog.textContent).toContain('api.example.com');
+  expect(dialog.textContent).toContain('the secret passage');
+  expect(dialog.textContent).toContain('whole text of at least one file');
+  expect(document.activeElement?.tagName).toBe('H2');
+  expect(api.confirmChat).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  expect(await screen.findByText('Approved answer')).toBeTruthy();
+  expect(api.confirmChat).toHaveBeenCalledWith('plan-1', true);
+});
+
+test('Escape in the review sends nothing and offers the question again', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async (req) => plan(req.requestId));
+  await ready();
+  act(() => void useChatStore.getState().sendMessage('Is this private?', { providerId: 'remote' }));
+  await screen.findByRole('dialog', { name: 'Review before sending' });
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(await screen.findByText('Not sent')).toBeTruthy();
+  expect(screen.queryByRole('dialog', { name: 'Review before sending' })).toBeNull();
+  expect(api.confirmChat).not.toHaveBeenCalled();
+  expect(api.hideAssistantWindow).not.toHaveBeenCalled();
+});
+
+test('update messages only announce a release that is newer', () => {
+  expect(releaseFrom('You are using the latest release (3.0.0).')).toBeNull();
+  expect(releaseFrom('Latest GitHub release: v3.1.0. Installed: 3.0.0. Download updates from GitHub Releases.')).toBe('3.1.0');
+  expect(isNewerVersion('3.1.0', '3.0.9')).toBe(true);
+  expect(isNewerVersion('2.9.0', '3.0.0')).toBe(false);
 });
