@@ -9,7 +9,7 @@ const desktop = isTauri() || (import.meta.env.DEV && new URLSearchParams(locatio
 // branch's CSS preload list to the entire conditional expression, rendering
 // the native app with the marketing stylesheet in production.
 const DesktopInterface = React.lazy(() => import('./App'));
-const WebsiteInterface = React.lazy(() => import('./MarketingSite'));
+const WebsiteInterface = React.lazy(() => import('./site/Site'));
 const Interface = desktop ? DesktopInterface : WebsiteInterface;
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
