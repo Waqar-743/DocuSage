@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
 import { useChatStore } from "./useChatStore";
-import type { DocumentComparison, Evidence, SourceSet, NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
+import type { IndexAction, IndexProgress, DocumentComparison, Evidence, SourceSet, NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
 import { useUiStore } from './useUiStore';
 
 const setsKey = 'docusage:sets:v3';
@@ -16,6 +16,8 @@ let activeSearch: string | undefined;
 let readerGeneration = 0;
 let compareGeneration = 0;
 type DocumentState = {
+  indexJobs: Record<string,IndexProgress>;
+  controlIndexJob: (path:string, action:IndexAction) => Promise<void>;
   compareDocuments: (leftId:string, rightId:string, question:string) => Promise<void>;
   comparison: DocumentComparison | null;
   comparing: boolean;
@@ -141,10 +143,29 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     }
   },
 
+  indexJobs: {},
+  controlIndexJob: async (path,action) => {
+    await api.controlIndexJob(path,action);
+    const job = get().indexJobs[path];
+    if (job && get().ingestingPaths[path] && action !== 'cancel') {
+      set(s=>({indexJobs:{...s.indexJobs,[path]:{...job, stage:action === 'pause' ? 'paused' : 'extracting'}}}));
+    }
+  },
   ingestFile: async (filePath) => {
+    if (get().ingestingPaths[filePath]) return null;
+    const report = (progress:IndexProgress) => set(s=>({indexJobs:{...s.indexJobs,[filePath]:progress}}));
+    report({filePath,stage:'queued',page:0,total:0});
     set((s) => ({ ingestingPaths: { ...s.ingestingPaths, [filePath]: true } }));
     try {
-      const res = await api.ingestDocument(filePath);
+      const res = await api.ingestDocument(filePath, progress=>{
+        if (get().indexJobs[filePath]?.stage !== 'paused') report(progress);
+      });
+      report({...get().indexJobs[filePath],stage:res.partialPages?.length ? 'partial' : 'ready'});
+      get().cancelSearch();
+      ++readerGeneration;
+      ++compareGeneration;
+      set({comparison:null, comparing:false, comparisonError:null, results:[], searchError:null,
+        selectedEvidence:null, reading:false, readerError:null});
       const doc: IndexedDocument = {
         id: res.id ?? res.sourcePath, revisionId:res.revisionId, partialPages:res.partialPages,
         path: res.sourcePath,
@@ -175,7 +196,9 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         delete nextIngesting[filePath];
         return { ingestingPaths: nextIngesting };
       });
-      useUiStore.getState().pushToast('error', `Ingest failed: ${String(err)}`);
+      const cancelled = /Cancelled/.test(String(err));
+      report({...get().indexJobs[filePath],stage:cancelled ? 'cancelled' : 'failed',error:String(err)});
+      if (!cancelled) useUiStore.getState().pushToast('error', `Ingest failed: ${String(err)}`);
       return null;
     }
   },
@@ -189,7 +212,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       get().cancelSearch();
       ++readerGeneration;
       ++compareGeneration;
-      set({comparison:null, comparing:false});
+      set({comparison:null, comparing:false, comparisonError:null, readerError:null, searchError:null});
       set((s) => ({ documents: s.documents.filter(d => d.path !== filePath), sourceSets,
         reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));
       localStorage.setItem(setsKey, JSON.stringify(sourceSets));

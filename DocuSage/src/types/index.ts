@@ -371,3 +371,12 @@ export type DocumentComparison = {
   leftName?: string;
   rightName?: string;
 };
+
+export type IndexAction = 'pause' | 'resume' | 'cancel';
+export type IndexProgress = {
+  filePath: string;
+  stage: 'queued' | 'extracting' | 'publishing' | 'paused' | 'cancelled' | 'failed' | 'ready' | 'partial';
+  page: number;
+  total: number;
+  error?: string;
+};

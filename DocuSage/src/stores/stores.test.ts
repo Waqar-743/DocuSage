@@ -199,3 +199,28 @@ it('rejects external bypass, replaces reviews and cancels on detach', async () =
   expect(useChatStore.getState().pendingPlans).toEqual([]);
   expect(useChatStore.getState().getActiveBranch().messages[1].isError).toBe(true);
 });
+
+it('cancels a paused refresh without replacing the original and allows retry', async () => {
+  vi.useFakeTimers();
+  try {
+    const path='/test/scan.pdf';
+    const store=useDocumentStore.getState;
+    const first=store().ingestFile(path);
+    await vi.advanceTimersByTimeAsync(600);
+    const original=await first;
+    expect(store().indexJobs[path].stage).toBe('partial');
+    const refresh=store().ingestFile(path);
+    await store().controlIndexJob(path,'pause');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(store().indexJobs[path].stage).toBe('paused');
+    await store().controlIndexJob(path,'cancel');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(await refresh).toBeNull();
+    expect(store().indexJobs[path].stage).toBe('cancelled');
+    expect((await api.listIndexedDocuments()).find(d=>d.path===path)?.revisionId).toBe(original?.revisionId);
+    const retry=store().ingestFile(path);
+    await vi.advanceTimersByTimeAsync(600);
+    expect((await retry)?.revisionId).not.toBe(original?.revisionId);
+    await store().removeDocument(path);
+  } finally { vi.useRealTimers(); }
+});

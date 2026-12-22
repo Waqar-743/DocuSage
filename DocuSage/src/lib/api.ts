@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
-  DocumentComparison, Evidence, ChatPlan, NetworkMode, AiProviderConfig,
+  IndexAction, IndexProgress, DocumentComparison, Evidence, ChatPlan, NetworkMode, AiProviderConfig,
   AiProviderConfigInput,
   AssistantSettings,
   AssistantStatus,
@@ -167,9 +167,35 @@ export async function getAllowedExtensions(): Promise<string[]> {
   return invoke<string[]>('get_allowed_extensions');
 }
 
-export async function ingestDocument(filePath: string): Promise<IngestResult> {
-  if (!isTauri()) {
-    await mockDelay(450);
+const previewJobs = new Map<string, {paused:boolean, cancelled:boolean}>();
+
+export async function controlIndexJob(filePath:string, action:IndexAction): Promise<void> {
+  if (isTauri()) return invoke('control_index_job', {filePath, action});
+  const job = previewJobs.get(filePath);
+  if (!job) throw Error('Job finished');
+  if (action === 'cancel') job.cancelled = true;
+  else job.paused = action === 'pause';
+}
+
+export async function ingestDocument(filePath: string, onProgress?: (event:IndexProgress) => void): Promise<IngestResult> {
+  if (isTauri()) {
+    const unsubscribe = onProgress && await (await import('@tauri-apps/api/event')).listen<IndexProgress>('index-progress', ({payload}) => {
+      if (payload.filePath === filePath) onProgress(payload);
+    });
+    try { return await invoke<IngestResult>('ingest_document', {filePath}); }
+    finally { unsubscribe?.(); }
+  }
+  if (previewJobs.has(filePath)) throw Error('Already indexing this document');
+  const job = {paused:false, cancelled:false};
+  previewJobs.set(filePath, job);
+  try {
+    const total = /\.pdf$/i.test(filePath) ? 3 : 1;
+    for (let page=1;page<=total;page++) {
+      onProgress?.({filePath,stage:'extracting',page,total});
+      do { await mockDelay(450/total); } while (job.paused && !job.cancelled);
+      if (job.cancelled) throw Error('Cancelled');
+    }
+    onProgress?.({filePath,stage:'publishing',page:0,total:1});
     const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
     const id = previewDocs.get(filePath)?.id ?? crypto.randomUUID();
     const revisionId = crypto.randomUUID();
@@ -188,12 +214,13 @@ export async function ingestDocument(filePath: string): Promise<IngestResult> {
       hasEmbeddings: false,
       embeddingModel: null,
     };
-  }
-  return invoke<IngestResult>('ingest_document', { filePath: String(filePath) });
+  } finally { previewJobs.delete(filePath); }
 }
 
 export async function deleteDocument(filePath: string): Promise<void> {
   if (!isTauri()) {
+    const active = previewJobs.get(filePath);
+    if (active) active.cancelled=true;
     previewHits.delete(previewDocs.get(filePath)?.id ?? '');
     previewDocs.delete(filePath);
     return;
