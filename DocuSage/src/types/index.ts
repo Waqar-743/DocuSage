@@ -97,6 +97,9 @@ export type ContextMode = 'none' | 'full' | 'hybridRag' | 'fts5Offline' | 'trunc
 export type MatchSource = 'hybrid' | 'vector' | 'keyword';
 
 export type ContextCitation = {
+  alias?: string;
+  evidence?: Evidence;
+  cited?: boolean;
   documentName: string;
   sourcePath: string;
   chunkIndex: number;
@@ -228,6 +231,8 @@ export type PartialDownload = {
 };
 
 export type IndexedDocument = {
+  revisionId?: string | null;
+  partialPages?: number[];
   id: string;
   path: string;
   name: string;
@@ -239,6 +244,9 @@ export type IndexedDocument = {
 };
 
 export type IngestResult = {
+  id?: string;
+  revisionId?: string;
+  partialPages?: number[];
   fileName: string;
   chunkCount: number;
   charCount: number;
@@ -337,3 +345,18 @@ export type ChatPlan = {
   expiresAt: number;
   telemetry: ContextTelemetry;
 };
+
+export type Evidence = {
+  id: string;
+  documentId: string;
+  revisionId: string;
+  blockId: string;
+  documentName: string;
+  page?: number | null;
+  lineRange?: [number, number] | null;
+  startByte: number;
+  endByte: number;
+  text: string;
+  method: 'keyword' | 'ocr';
+};
+export type SourceSet = {id: string; name: string; documentIds: string[]};

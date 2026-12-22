@@ -1,10 +1,32 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
 import { useChatStore } from "./useChatStore";
-import type { NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
+import type { Evidence, SourceSet, NetworkMode, ContextTelemetry, IndexedDocument } from '../types';
 import { useUiStore } from './useUiStore';
 
+const setsKey = 'docusage:sets:v3';
+function readSets(): SourceSet[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(setsKey) ?? '[]');
+    return raw.filter((s: SourceSet) => typeof s?.name === 'string' && typeof s.id === 'string' &&
+      Array.isArray(s.documentIds) && s.documentIds.every(id => typeof id === 'string'));
+  } catch { return []; }
+}
+let activeSearch: string | undefined;
+let readerGeneration = 0;
 type DocumentState = {
+  searchPassages: (scope: string[], query: string) => Promise<void>;
+  cancelSearch: () => void;
+  results: Evidence[];
+  searching: boolean;
+  searchError: string | null;
+  openEvidence: (id: string) => Promise<void>;
+  selectedEvidence: Evidence | null;
+  reading: boolean;
+  readerError: string | null;
+  sourceSets: SourceSet[];
+  saveSourceSet: (name: string, documentIds: string[]) => void;
+  deleteSourceSet: (id: string) => void;
   networkMode: NetworkMode;
   setNetworkMode: (mode: NetworkMode) => Promise<void>;
   documents: IndexedDocument[];
@@ -20,7 +42,51 @@ type DocumentState = {
   recordTelemetry: (telemetry: ContextTelemetry) => void;
 };
 
-export const useDocumentStore = create<DocumentState>((set) => ({
+export const useDocumentStore = create<DocumentState>((set, get) => ({
+  results: [], searching: false, searchError: null, selectedEvidence: null, reading:false, readerError:null,
+  sourceSets: readSets(),
+  saveSourceSet: (name, ids) => {
+    const documentIds = [...new Set(ids)].filter(id => get().documents.some(d => d.id === id));
+    if (!name.trim() || !documentIds.length) throw Error('Choose a name and at least one file');
+    const sourceSets = [...get().sourceSets, {id:crypto.randomUUID(), name:name.trim(), documentIds}];
+    localStorage.setItem(setsKey, JSON.stringify(sourceSets));
+    set({sourceSets});
+  },
+  deleteSourceSet: id => {
+    const sourceSets = get().sourceSets.filter(s => s.id !== id);
+    localStorage.setItem(setsKey, JSON.stringify(sourceSets));
+    set({sourceSets});
+  },
+  cancelSearch: () => {
+    if (activeSearch) void api.stopChat(activeSearch).catch(() => {});
+    activeSearch = undefined;
+    set({ searching:false });
+  },
+  searchPassages: async (scope, query) => {
+    get().cancelSearch();
+    const requestId = activeSearch = crypto.randomUUID();
+    set({searching:true, results:[], searchError:null});
+    try {
+      const results = await api.searchPassages(scope, query, 10, requestId);
+      if (requestId === activeSearch) set({results});
+    } catch (err) {
+      if (requestId === activeSearch) set({searchError:String(err)});
+    } finally {
+      if (requestId === activeSearch) { activeSearch = undefined; set({searching:false}); }
+    }
+  },
+  openEvidence: async id => {
+    const generation = ++readerGeneration;
+    set({selectedEvidence:null, readerError:null, reading:true});
+    try {
+      const selectedEvidence = await api.readEvidence(id);
+      if (generation === readerGeneration) set({selectedEvidence});
+    } catch (err) {
+      if (generation === readerGeneration) set({readerError:String(err)});
+    } finally {
+      if (generation === readerGeneration) set({reading:false});
+    }
+  },
   networkMode: 'localContent',
   setNetworkMode: async mode => {
     await api.setNetworkMode(mode);
@@ -62,7 +128,7 @@ export const useDocumentStore = create<DocumentState>((set) => ({
     try {
       const res = await api.ingestDocument(filePath);
       const doc: IndexedDocument = {
-        id: res.sourcePath,
+        id: res.id ?? res.sourcePath, revisionId:res.revisionId, partialPages:res.partialPages,
         path: res.sourcePath,
         name: res.fileName,
         chunkCount: res.chunkCount,
@@ -100,7 +166,13 @@ export const useDocumentStore = create<DocumentState>((set) => ({
     try {
       await api.deleteDocument(filePath);
       useChatStore.getState().detachEverywhere(filePath);
-      set((s) => ({ documents: s.documents.filter((d) => d.path !== filePath) }));
+      const removed = get().documents.find(d => d.path === filePath)?.id;
+      const sourceSets = get().sourceSets.map(s => ({...s, documentIds:s.documentIds.filter(id => id !== removed)})).filter(s => s.documentIds.length);
+      get().cancelSearch();
+      ++readerGeneration;
+      set((s) => ({ documents: s.documents.filter(d => d.path !== filePath), sourceSets,
+        reading:false, selectedEvidence:null, results:[], latestTelemetry:null, telemetryHistory:[] }));
+      localStorage.setItem(setsKey, JSON.stringify(sourceSets));
       useUiStore.getState().pushToast('info', 'Removed document from local SQLite index.');
     } catch (err) {
       useUiStore.getState().pushToast('error', `Failed to remove document: ${String(err)}`);

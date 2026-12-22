@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
-  ChatPlan, NetworkMode, AiProviderConfig,
+  Evidence, ChatPlan, NetworkMode, AiProviderConfig,
   AiProviderConfigInput,
   AssistantSettings,
   AssistantStatus,
@@ -170,10 +170,19 @@ export async function ingestDocument(filePath: string): Promise<IngestResult> {
   if (!isTauri()) {
     await mockDelay(450);
     const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+    const id = previewDocs.get(filePath)?.id ?? crypto.randomUUID();
+    const revisionId = crypto.randomUUID();
+    const text = fileName + ' — Cancellation requires ' + (previewDocs.size % 2 ? '60' : '30') + ' days of notice. The service fee is due in January.';
+    const partialPages = /scan/i.test(fileName) ? [2] : [];
+    previewDocs.set(filePath, {id, revisionId, name:fileName, path:filePath, chunkCount:1,
+      charCount:text.length, partialPages, updatedAt:Math.floor(Date.now()/1000), embeddingModel:null, hasEmbeddings:false});
+    previewHits.set(id, {id:revisionId, documentId:id, revisionId, documentName:fileName,
+      blockId:revisionId, text, startByte:0, endByte:new TextEncoder().encode(text).length, method:'keyword',
+      ...(/\.pdf$/i.test(fileName) ? {page:1} : {lineRange:[1,1] as [number,number]})});
     return {
-      fileName,
-      chunkCount: 14,
-      charCount: 8400,
+      fileName, id, revisionId, partialPages,
+      chunkCount: 1,
+      charCount: text.length,
       sourcePath: filePath,
       hasEmbeddings: false,
       embeddingModel: null,
@@ -183,12 +192,16 @@ export async function ingestDocument(filePath: string): Promise<IngestResult> {
 }
 
 export async function deleteDocument(filePath: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    previewHits.delete(previewDocs.get(filePath)?.id ?? '');
+    previewDocs.delete(filePath);
+    return;
+  }
   await invoke<void>('delete_document', { filePath });
 }
 
 export async function listIndexedDocuments(): Promise<IndexedDocument[]> {
-  if (!isTauri()) return [];
+  if (!isTauri()) return [...previewDocs.values()];
   return invoke<IndexedDocument[]>('list_indexed_documents');
 }
 
@@ -521,4 +534,24 @@ export async function confirmChat(planId: string, approveFull = false): Promise<
     throw Error('Review required');
   await mockDelay(100);
   return { reply: 'Simulated reply from ' + pending.plan.model, stopped: false, telemetry: pending.plan.telemetry };
+}
+
+const previewDocs = new Map<string, IndexedDocument>();
+const previewHits = new Map<string, Evidence>();
+export async function searchPassages(scope: string[], query: string, limit: number, requestId: string): Promise<Evidence[]> {
+  if (!scope.length) throw Error('Select at least one document');
+  if (isTauri()) return invoke('search_passages', {scope, query, limit, requestId});
+  await mockDelay(100);
+  const terms = query.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  return scope.map(id => {
+    const hit = previewHits.get(id);
+    if (!hit) throw Error('SourceUnavailable');
+    return hit;
+  }).filter(hit => terms.some(t => hit.text.toLowerCase().includes(t))).slice(0, limit);
+}
+export async function readEvidence(id: string): Promise<Evidence> {
+  if (isTauri()) return invoke('read_evidence', {id});
+  const hit = Array.from(previewHits.values()).find(h => h.id === id);
+  if (!hit) throw Error('SourceUnavailable');
+  return hit;
 }
