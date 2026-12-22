@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::services::ai_client::{ChatMessage, ChatTokenPayload};
+use crate::services::ai_client::{ChatMessage, ChatEvents};
 use crate::services::device;
 use crate::services::local_engine::GenerationRequest;
 use crate::services::local_log;
@@ -414,11 +414,10 @@ impl LocalRuntimeManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat(
         &self,
-        app: &AppHandle,
+        events:&mut ChatEvents<'_>,
         system_prompt: &str,
         history: &[ChatMessage],
         prompt: &str,
-        request_id: &str,
         temperature: f32,
         grounded: bool,
         cancel_token: CancellationToken,
@@ -462,32 +461,7 @@ impl LocalRuntimeManager {
             generating: true,
         };
 
-        let app_clone = app.clone();
-        let req_id_owned = request_id.to_string();
-
-        let gen_res = slot
-            .worker
-            .generate_streaming(&req, &cancel_token, |tok| {
-                let _ = app_clone.emit(
-                    "chat-token",
-                    ChatTokenPayload {
-                        request_id: req_id_owned.clone(),
-                        token: tok.to_string(),
-                        done: false,
-                    },
-                );
-            })
-            .await;
-
-        let _ = app.emit(
-            "chat-token",
-            ChatTokenPayload {
-                request_id: request_id.to_string(),
-                token: String::new(),
-                done: true,
-            },
-        );
-
+        let gen_res = slot.worker.generate_streaming(&req,&cancel_token,|tok|events.token(tok)).await;
         match gen_res {
             Ok(output) => {
                 if slot.worker.is_alive() {

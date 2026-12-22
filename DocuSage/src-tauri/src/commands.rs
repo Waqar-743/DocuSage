@@ -246,6 +246,8 @@ async fn execute(
 ) -> Result<ChatSendResponse, String> {
     let handle = state.register_request(&req.request_id)?;
     let provider = resolve_provider(&app, req.provider_id.as_deref())?;
+    let mut events =
+        crate::services::ai_client::ChatEvents::new(&app, &req.request_id, handle.token.clone());
     let is_local = provider.provider == AiProviderKind::Local;
     if is_local == approval.is_some() {
         return Err("Provider changed or remote review required".into());
@@ -296,11 +298,10 @@ async fn execute(
         state
             .local_runtime
             .stream_chat(
-                &app,
+                &mut events,
                 &prepared.system_prompt,
                 &req.history,
                 &req.prompt,
-                &req.request_id,
                 provider.temperature,
                 grounded,
                 handle.token.clone(),
@@ -308,7 +309,7 @@ async fn execute(
             .await?
     } else {
         stream_chat_completion(
-            &app,
+            &mut events,
             &state.http,
             &provider,
             &api_key,
@@ -317,13 +318,14 @@ async fn execute(
             &prepared.system_prompt,
             &req.history,
             &req.prompt,
-            &req.request_id,
             grounded,
             handle.token.clone(),
         )
         .await?
     };
 
+    let stopped = stopped || handle.token.is_cancelled();
+    events.finish(stopped);
     if reply.is_empty() {
         reply = if stopped {
             "Generation stopped.".to_string()

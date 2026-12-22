@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import * as api from '../lib/api';
-import { createEmptyChat, loadOrMigrateState, persistV2State } from '../lib/migration';
+import { createEmptyChat, loadOrMigrateState, mirror, persistV2State } from '../lib/migration';
 import type {
   DocumentComparison, ChatPlan, ChatBranch,
   ChatFolder,
@@ -206,7 +206,6 @@ const boot = loadOrMigrateState();
 
 export const useChatStore = create<ChatState>((set, get) => ({
   checkpointWorkspace: async () => {
-    const { mirror } = await import('../lib/migration');
     await mirror(loadOrMigrateState());
     localStorage.setItem('docusage:experimental-checkpoints','true');
   },
@@ -661,7 +660,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   handleStreamToken: (requestId, token, done) => {
-    if (!get().activeStreams[requestId]) return;
+    if (!get().activeStreams[requestId] || stopped.has(requestId)) return;
     const prev = pendingTokens.get(requestId);
     pendingTokens.set(requestId, { text: (prev?.text ?? '') + token, done: done || Boolean(prev?.done) });
 
@@ -679,8 +678,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
   handleStreamContext: (telemetry) => {
-    useDocumentStore.getState().recordTelemetry(telemetry);
     const meta = get().activeStreams[telemetry.requestId];
+    if (!meta || stopped.has(telemetry.requestId)) return;
+    useDocumentStore.getState().recordTelemetry(telemetry);
     if (!meta || meta.kind !== 'chat') return;
     set((s) => ({
       chats: s.chats.map((c) =>

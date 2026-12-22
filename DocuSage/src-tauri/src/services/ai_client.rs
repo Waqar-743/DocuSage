@@ -27,6 +27,59 @@ pub struct ChatTokenPayload {
     pub request_id: String,
     pub token: String,
     pub done: bool,
+    pub sequence: u64,
+    pub phase: &'static str,
+}
+
+pub struct ChatEvents<'a> {
+    app: &'a AppHandle,
+    request_id: &'a str,
+    sequence: u64,
+    outcome: &'static str,
+    cancel: CancellationToken,
+}
+
+impl<'a> ChatEvents<'a> {
+    pub fn new(app: &'a AppHandle, request_id: &'a str, cancel: CancellationToken) -> Self {
+        Self {
+            app,
+            request_id,
+            sequence: 0,
+            outcome: "error",
+            cancel,
+        }
+    }
+    pub fn token(&mut self, token: &str) {
+        if !self.cancel.is_cancelled() {
+            self.emit(token, "streaming", false)
+        }
+    }
+    pub fn finish(&mut self, stopped: bool) {
+        self.outcome = if stopped { "stopped" } else { "complete" };
+    }
+    fn emit(&mut self, token: &str, phase: &'static str, done: bool) {
+        self.sequence += 1;
+        let _ = self.app.emit(
+            "chat-token",
+            ChatTokenPayload {
+                request_id: self.request_id.into(),
+                token: token.into(),
+                phase,
+                done,
+                sequence: self.sequence,
+            },
+        );
+    }
+}
+impl Drop for ChatEvents<'_> {
+    fn drop(&mut self) {
+        let phase = if self.cancel.is_cancelled() {
+            "stopped"
+        } else {
+            self.outcome
+        };
+        self.emit("", phase, true);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,7 +207,7 @@ fn to_openai_messages(system_prompt: &str, history: &[ChatMessage], prompt: &str
         } else {
             "assistant"
         };
-        let text = msg.text.trim();
+        let text = &msg.text;
         if !text.is_empty() {
             messages.push(serde_json::json!({ "role": role, "content": text }));
         }
@@ -236,7 +289,7 @@ pub fn effective_model(
 /// Emits `chat-token` events progressively and returns the accumulated reply.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat_completion(
-    app: &AppHandle,
+    events: &mut ChatEvents<'_>,
     http: &AiHttpClient,
     config: &AiProviderConfig,
     api_key: &str,
@@ -245,7 +298,6 @@ pub async fn stream_chat_completion(
     system_prompt: &str,
     history: &[ChatMessage],
     prompt: &str,
-    request_id: &str,
     grounded: bool,
     cancel_token: CancellationToken,
 ) -> Result<(String, bool), String> {
@@ -364,7 +416,7 @@ pub async fn stream_chat_completion(
     let response = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => {
-            emit_done(app, request_id);
+
             return Ok((String::new(), true));
         }
         res = response_fut => res.map_err(|e| redact_secret(&format!("Provider request failed: {}", e.without_url()), api_key))?,
@@ -372,15 +424,8 @@ pub async fn stream_chat_completion(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = redact_secret(&body, api_key).chars().take(260).collect();
         return Err(format!(
-            "Provider returned HTTP {status}. {}",
-            if snippet.trim().is_empty() {
-                "Check the model, endpoint, and credentials.".to_string()
-            } else {
-                snippet
-            }
+            "Provider returned HTTP {status}. Check the model, endpoint, and credentials."
         ));
     }
 
@@ -410,17 +455,9 @@ pub async fn stream_chat_completion(
             match delta {
                 StreamDelta::Token(tok) if !tok.is_empty() => {
                     full_reply.push_str(&tok);
-                    let _ = app.emit(
-                        "chat-token",
-                        ChatTokenPayload {
-                            request_id: request_id.to_string(),
-                            token: tok,
-                            done: false,
-                        },
-                    );
+                    events.token(&tok);
                 }
                 StreamDelta::Done => {
-                    emit_done(app, request_id);
                     return Ok((full_reply.trim().to_string(), stopped));
                 }
                 _ => {}
@@ -430,35 +467,17 @@ pub async fn stream_chat_completion(
 
     if !stopped {
         for delta in parser.finish() {
-            if let StreamDelta::Token(tok) = delta {
-                if !tok.is_empty() {
+            match delta {
+                StreamDelta::Done => return Ok((full_reply.trim().to_string(), false)),
+                StreamDelta::Token(tok) => {
+                    events.token(&tok);
                     full_reply.push_str(&tok);
-                    let _ = app.emit(
-                        "chat-token",
-                        ChatTokenPayload {
-                            request_id: request_id.to_string(),
-                            token: tok,
-                            done: false,
-                        },
-                    );
                 }
             }
         }
+        return Err("Stream interrupted before the provider confirmed completion.".into());
     }
-
-    emit_done(app, request_id);
-    Ok((full_reply.trim().to_string(), stopped))
-}
-
-fn emit_done(app: &AppHandle, request_id: &str) {
-    let _ = app.emit(
-        "chat-token",
-        ChatTokenPayload {
-            request_id: request_id.to_string(),
-            token: String::new(),
-            done: true,
-        },
-    );
+    Ok((full_reply.trim().to_string(), true))
 }
 
 /// Dynamically fetch available models from a provider ("Verify & Fetch Models"),
