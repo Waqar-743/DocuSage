@@ -381,7 +381,7 @@ impl LocalRuntimeManager {
         _gguf_path: &Path,
     ) -> Result<LocalRuntimeStatus, String> {
         Err(
-            "Offline document search already uses built-in SQLite FTS5. For dense vector embeddings, configure Ollama or a cloud provider in Settings -> RAG & Context."
+            "Keyword search is ready. Semantic packs are disabled pending evaluation."
                 .to_string(),
         )
     }

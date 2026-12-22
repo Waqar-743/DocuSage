@@ -167,3 +167,35 @@ describe('evidence and consent', () => {
     localStorage.clear();
   });
 });
+
+it('pins both comparison sides, exports optional quotes and rejects stale reader links', async () => {
+  const left = await api.ingestDocument('/left/terms.txt');
+  const right = await api.ingestDocument('/right/terms.txt');
+  const result = await api.compareDocuments(left.id!,right.id!,'cancellation');
+  expect(result.left[0].documentId).toBe(left.id);
+  expect(result.right[0].documentId).toBe(right.id);
+  expect(api.comparisonMarkdown(result)).not.toContain('/left');
+  expect(api.comparisonMarkdown(result)).not.toContain('days of notice');
+  expect(api.comparisonMarkdown(result,true)).toContain('days of notice');
+  useChatStore.getState().saveComparison(result);
+  useChatStore.getState().resetFromStorage();
+  expect(useChatStore.getState().getActiveBranch().messages.slice(-1)[0].comparison).toEqual(result);
+  await api.ingestDocument('/left/terms.txt');
+  await expect(api.readEvidence(result.left[0].id)).rejects.toThrow();
+});
+
+it('rejects external bypass, replaces reviews and cancels on detach', async () => {
+  const original = await vi.importActual<typeof api>('../lib/api');
+  await expect(original.chatSend({requestId:'bypass',providerId:'r',prompt:'p',attachedPaths:[],history:[]})).rejects.toThrow();
+  const chat = useChatStore.getState().createChat({attachedDocPaths:['/a']});
+  const sending = useChatStore.getState().sendMessage('p',{providerId:'remote'});
+  await vi.waitFor(() => expect(useChatStore.getState().pendingPlans.length).toBe(1));
+  const plan = useChatStore.getState().pendingPlans[0];
+  await useChatStore.getState().excludeHistory(plan.planId);
+  await vi.waitFor(() => expect(useChatStore.getState().pendingPlans[0]?.history).toEqual([]));
+  await expect(api.confirmChat(plan.planId,true)).rejects.toThrow();
+  useChatStore.getState().detachDocFromChat(chat.id,'/a');
+  await sending;
+  expect(useChatStore.getState().pendingPlans).toEqual([]);
+  expect(useChatStore.getState().getActiveBranch().messages[1].isError).toBe(true);
+});

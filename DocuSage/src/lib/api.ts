@@ -121,6 +121,7 @@ function mockDelay(ms = 400): Promise<void> {
 
 export async function chatSend(req: ChatSendRequest): Promise<ChatSendResponse> {
   if (!isTauri()) {
+    if (req.providerId && req.providerId !== 'local') throw Error('Remote review required');
     await mockDelay(500);
     const hasDocs = req.attachedPaths.length > 0;
     const telemetry: ContextTelemetry = {
@@ -237,6 +238,8 @@ export async function downloadModel(
   expectedSha256?: string,
 ): Promise<string> {
   if (!isTauri()) {
+    if (mockMode === 'strictOffline') throw Error('Strict offline');
+    if (!expectedSha256) throw Error('No reviewed checksum');
     await mockDelay(700);
     return `/mock/models/${filename}`;
   }
@@ -413,6 +416,7 @@ export async function setAssistantWindowMode(windowMode: AssistantWindowMode): P
 }
 
 export async function checkForUpdates(): Promise<string> {
+  if (!isTauri() && mockMode === 'strictOffline') throw Error('Strict offline');
   if (!isTauri()) return 'Updates are checked against GitHub Releases on desktop.';
   return invoke<string>('check_for_updates');
 }
@@ -422,7 +426,7 @@ export async function checkForUpdates(): Promise<string> {
 export async function listAiProviderConfigs(): Promise<ProviderList> {
   if (!isTauri()) {
     return {
-      activeProviderId: 'local',
+      activeProviderId: mockProvider,
       secureStorageAvailable: true,
       providers: [
         {
@@ -439,6 +443,7 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
           apiKeySet: false,
           options: {},
         },
+        ...mockProviders.values(),
       ],
     };
   }
@@ -447,31 +452,45 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
 
 export async function saveAiProviderConfig(input: AiProviderConfigInput): Promise<AiProviderConfig> {
   if (!isTauri()) {
-    return {
-      ...input,
+    const {apiKey, deleteApiKey, ...profile} = input;
+    const saved = {
+      ...profile,
       id: input.id ?? `provider-${Date.now()}`,
-      apiKeySet: !!input.apiKey && !input.deleteApiKey,
+      apiKeySet: !!apiKey && !deleteApiKey,
       baseUrl: input.baseUrl ?? null,
       model: input.model ?? null,
       organization: input.organization ?? null,
       project: input.project ?? null,
     };
+    mockProviders.set(saved.id, saved);
+    mockReviews.clear();
+    return saved;
   }
   return invoke<AiProviderConfig>('save_ai_provider_config', { input });
 }
 
 export async function deleteAiProviderConfig(providerId: string): Promise<void> {
-  if (!isTauri()) return;
+  if (!isTauri()) {
+    mockProviders.delete(providerId);
+    if (mockProvider === providerId) mockProvider = 'local';
+    mockReviews.clear();
+    return;
+  }
   await invoke<void>('delete_ai_provider_config', { providerId });
 }
 
 export async function setActiveAiProvider(providerId: string): Promise<string> {
-  if (!isTauri()) return providerId;
+  if (!isTauri()) {
+    mockReviews.clear();
+    mockProvider = providerId;
+    return providerId;
+  }
   return invoke<string>('set_active_ai_provider', { providerId });
 }
 
 export async function testAiProviderConnection(providerId: string): Promise<ProviderTestResult> {
   if (!isTauri()) {
+    if (mockMode === 'strictOffline' && providerId !== 'local') throw Error('Strict offline');
     await mockDelay(350);
     return {
       ok: true,
@@ -500,6 +519,8 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+const mockProviders = new Map<string,AiProviderConfig>();
+let mockProvider = 'local';
 let mockMode: NetworkMode = 'localContent';
 const mockReviews = new Map<string, { plan: ChatPlan; req: ChatSendRequest }>();
 export async function getNetworkMode(): Promise<NetworkMode> {
@@ -517,8 +538,8 @@ export async function prepareChat(req: ChatSendRequest): Promise<ChatPlan> {
     ? 'Use the following simulated passage. Cancellation requires thirty days of notice.'
     : 'You are a helpful assistant.';
   const plan: ChatPlan = {
-    planId: crypto.randomUUID(), requestId: req.requestId, destination: 'https://preview.invalid/v1',
-    model: req.modelOverride || req.providerId || 'preview', prompt: req.prompt, history: req.history,
+    planId: crypto.randomUUID(), requestId: req.requestId, destination: mockProviders.get(req.providerId ?? '')?.baseUrl ?? 'https://preview.invalid/v1',
+    model: req.modelOverride || mockProviders.get(req.providerId ?? '')?.model || req.providerId || 'preview', prompt: req.prompt, history: req.history,
     systemPrompt, expiresAt: Date.now() + 60000,
     telemetry: { requestId: req.requestId, citations: [], documentCount: req.attachedPaths.length,
       mode: req.attachedPaths.length ? 'full' : 'none', estimatedTokens: 28, totalChars: systemPrompt.length },
@@ -565,7 +586,7 @@ export async function compareDocuments(leftId:string, rightId:string, question:s
 }
 
 export function comparisonMarkdown(data:DocumentComparison, includeQuotes=false): string {
-  const escape = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('|','&#124;').replace(/[\r\n]+/g,' ');
+  const escape = (s:string) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\|/g,'&#124;').replace(/[\r\n]+/g,' ');
   const excerpts = (hits:Evidence[]) => hits.length ? hits.map(h => escape(h.documentName) + ' (' +
     (h.page ? 'page ' + h.page : 'lines ' + h.lineRange?.join('-')) + ', ' + h.revisionId + ')' +
     (includeQuotes ? ' “' + escape(h.text) + '”' : '')).join('<br>') : 'Not found in searched passages';
