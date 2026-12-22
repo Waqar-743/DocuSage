@@ -207,14 +207,14 @@ test('Escape closes settings without hiding the assistant', async () => {
   expect(api.hideAssistantWindow).not.toHaveBeenCalled();
 });
 
-test('RAG reset surfaces storage failure instead of claiming success', async () => {
+test('document search reset surfaces storage failure instead of claiming success', async () => {
   vi.mocked(api.saveRagConfig).mockRejectedValueOnce('Disk full');
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  fireEvent.click(screen.getByRole('button', { name: 'RAG & Context' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Document search' }));
   fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
   expect(await screen.findByText('Failed to reset RAG settings: Disk full')).toBeTruthy();
-  expect(screen.queryByText('Reset to defaults.')).toBeNull();
+  expect(screen.queryByText('Back to the recommended settings.')).toBeNull();
 });
 
 test('deleting an indexed document removes it from backend and UI', async () => {
@@ -231,9 +231,42 @@ test('deleting an indexed document removes it from backend and UI', async () => 
     },
   ]);
   await ready();
-  fireEvent.click(screen.getByRole('button', { name: /Docs/ }));
+  fireEvent.click(screen.getByRole('tab', { name: /Docs/ }));
   const remove = await screen.findByRole('button', { name: 'Delete document guide.pdf' });
   fireEvent.click(remove);
+  // First click only asks for confirmation.
+  expect(api.deleteDocument).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove: Delete document guide.pdf' }));
   await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/guide.pdf'));
   expect(screen.queryByText('guide.pdf')).toBeNull();
+});
+
+test('deleting a chat asks for confirmation first', async () => {
+  await ready();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete chat First chat' }));
+  expect(screen.getByRole('button', { name: 'First chat' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete: Delete chat First chat' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'First chat' })).toBeNull());
+});
+
+test('removing a document detaches it from every chat that used it', async () => {
+  vi.mocked(api.listIndexedDocuments).mockResolvedValueOnce([
+    { id: '/tmp/a.md', path: '/tmp/a.md', name: 'a.md', chunkCount: 1, charCount: 10, embeddingModel: null, hasEmbeddings: false, updatedAt: 1 },
+  ]);
+  await ready();
+  const firstId = useChatStore.getState().activeChatId;
+  useChatStore.getState().attachDocToChat(firstId, '/tmp/a.md');
+  act(() => {
+    useChatStore.getState().createChat();
+  });
+  const secondId = useChatStore.getState().activeChatId;
+  useChatStore.getState().attachDocToChat(secondId, '/tmp/a.md');
+
+  fireEvent.click(screen.getByRole('tab', { name: /Docs/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete document a.md' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove: Delete document a.md' }));
+  await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith('/tmp/a.md'));
+  await waitFor(() =>
+    expect(useChatStore.getState().chats.every((c) => !c.attachedDocPaths.includes('/tmp/a.md'))).toBe(true),
+  );
 });
