@@ -83,6 +83,119 @@ mod experiment {
     };
     use sha2::{Digest, Sha256};
     const PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+    use crate::services::vector_store::{encode_embedding, VectorStore};
+
+    fn fingerprint(pin: &str) -> Result<String, String> {
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid digest".into());
+        }
+        Ok(format!(
+            "v3:bge-small-en-v1.5:{}:gguf-tokenizer:llama-0.1.159:512:cls:l2:384:{PREFIX}",
+            pin.to_ascii_lowercase()
+        ))
+    }
+
+    // Exactly one reviewed batch. Each committed row is its own resume marker.
+    // Inference and hashing finish before the transaction starts.
+    fn commit_batch(
+        store: &VectorStore,
+        pin: &str,
+        expected: &[String],
+        output: Vec<(usize, Vec<f32>)>,
+        free: u64,
+    ) -> Result<(), String> {
+        if free < 1024 * 1024 * 1024 {
+            return Err("Pause enrichment and unload encoder".into());
+        }
+        if expected.is_empty()
+            || expected.len() > 32
+            || output.len() != expected.len()
+            || expected
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != expected.len()
+        {
+            return Err("Invalid batch".into());
+        }
+        let space = fingerprint(pin)?;
+        let mut rows = std::collections::BTreeMap::new();
+        for (index, vector) in output {
+            if index >= expected.len()
+                || rows
+                    .insert(index, encode_embedding(&normalize(&vector)?))
+                    .is_some()
+            {
+                return Err("Invalid output index".into());
+            }
+        }
+        let mut db = store.open()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for (index, bytes) in rows {
+            tx.execute(
+                "INSERT INTO span_vectors(span_id,fingerprint,embedding) VALUES(?1,?2,?3)
+                ON CONFLICT(span_id,fingerprint) DO UPDATE SET embedding=excluded.embedding",
+                rusqlite::params![expected[index], space, bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn batch_rejects_missing_duplicate_stale_and_low_memory_outputs() {
+        use crate::services::index_jobs::Publication;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let db = VectorStore::new(root.join("workspace-v3.db"));
+        let path = root.join("terms.txt");
+        let file = path.to_str().unwrap();
+        let publish = |text: &str| {
+            std::fs::write(file, text).unwrap();
+            let data = Publication::extract(file, &Default::default()).unwrap();
+            let id = db.publish(file, "terms.txt", &data).unwrap();
+            format!("{id}:{}:0", data.revision)
+        };
+        let span = publish("notice period");
+        let pin = "a".repeat(64);
+        let vec = vec![1.; 384];
+        let ids = [span.clone()];
+        let save = |ids: &[String], output, free| commit_batch(&db, &pin, ids, output, free);
+        assert!(save(&ids, vec![], u64::MAX).is_err());
+        assert!(save(&ids, vec![(0, vec.clone())], 0).is_err());
+        assert!(save(
+            &[span.clone(), "missing".into()],
+            vec![(0, vec.clone()), (0, vec.clone())],
+            u64::MAX
+        )
+        .is_err());
+        assert!(save(
+            &[span.clone(), "missing".into()],
+            vec![(1, vec.clone()), (0, vec.clone())],
+            u64::MAX
+        )
+        .is_err());
+        let search = |pin: &str| {
+            db.hybrid_search(
+                "delay",
+                Some(&vec),
+                Some(&fingerprint(pin).unwrap()),
+                Some(&[file.to_owned()]),
+                1,
+                200,
+            )
+            .unwrap()
+            .used_vectors
+        };
+        assert!(!search(&pin));
+        save(&ids, vec![(0, vec.clone())], u64::MAX).unwrap();
+        assert!(search(&pin));
+        assert!(!search(&"b".repeat(64)));
+        publish("updated notice period");
+        assert!(!search(&pin));
+        assert!(save(&ids, vec![(0, vec.clone())], u64::MAX).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn normalize(input: &[f32]) -> Result<Vec<f32>, String> {
         let norm = input.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -112,9 +225,13 @@ mod experiment {
         let path = std::env::var("DOCUSAGE_TEST_ENCODER").map_err(|_| "Missing pack")?;
         let pin =
             std::env::var("DOCUSAGE_TEST_ENCODER_SHA256").map_err(|_| "Missing reviewed digest")?;
-        let hash = hex::encode(Sha256::digest(
-            std::fs::read(&path).map_err(|e| e.to_string())?,
-        ));
+        let mut hasher = Sha256::new();
+        std::io::copy(
+            &mut std::fs::File::open(&path).map_err(|e| e.to_string())?,
+            &mut hasher,
+        )
+        .map_err(|e| e.to_string())?;
+        let hash = hex::encode(hasher.finalize());
         if hash != pin {
             return Err("Encoder checksum mismatch".into());
         }

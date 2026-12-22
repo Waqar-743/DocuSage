@@ -4,13 +4,13 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 
 | Phase | In place | Gaps and release checks |
 | --- | --- | --- |
-| 1A | Scoped displacement, invalid FTS, budget, stale revision, PDF fixtures, opt-in stage and submit-to-paint opportunity timers. | Actual first focus and painted UI, pre-change A/B runs, locked 200-question set and independent grading remain open. |
+| 1A | Scoped displacement, invalid FTS, budget, stale revision, PDF fixtures, opt-in stage and submit-to-paint opportunity timers. Hash-pinned 200-question synthetic diagnostic. | Actual first focus and painted UI, pre-change A/B runs, independent acceptance set and support grading remain open. |
 | 1B | Lexical overlay and migration notice, native grants, single-use preview, endpoint-bound credentials, offline policy, interrupted streams and backup quarantine. Preview uses indexed fixtures, enabled profiles and cancellable waits. | Packaged network trace and full provider matrix. Frontend owner must correct excerpts-only website claims. |
 | 1C | Authorized candidates, typed misses, atomic replacement, job revocation, impact preview, multi-chat detach and optional purge including comparison evidence. | UI owner must present affected records and confirm the requested removal scope. |
 | 1D | Guarded downloads and removal, CSP, manual updater, signed manifest verification and website CI assertion. | Privacy check fails in index.html, src/marketing/data.ts and src/marketing/PrivacyVault.tsx. Fix before publishing. Release build, installer upgrade and interruption rehearsal, signed staging and real GGUF smoke test pending. |
 | 2 | Side-by-side SQLite copy with Windows space check, journal, sample hashes and version guard. Integrity and FTS rebuild API, backup validation, opt-in checkpoints and 50-row branch pages. Exact spans, partial pages, saved sets, 64 MiB cache cap, unchanged refresh shortcut, bounded search, cancellation during SQL and hashing. | WebView stays authoritative pending forced power-loss, disk-full and downgrade tests. No automatic legacy cleanup, durable job resumption or authoritative SQLite cutover. UI owner covers repair, relink, keyboard and painted search. |
 | 3 | Complete history turns, worker template token limit, bounded local excerpt reduction, conservative remote estimate, scope and whole-text disclosure, quote and alias checks, stream sequence, worker deadlines and idle eviction. | CPU tuning, real model support grading, hung-worker and 100-cycle qualification, startup, themes and keyboard tests remain open. Frontend owner must pass event sequence and display all whole-text flags. |
-| 4 | Test-only encoder parity and bounded vector ranking (daedf20). | Keep lexical only. No qualified encoder, persistent enrichment, hybrid gain or memory result. |
+| 4 | Test-only encoder parity, indexed atomic batches, separate span vectors with complete fingerprint, stale/duplicate/nonfinite/low-memory rejection, bounded ranking and lexical diagnostic. | Keep lexical only. No qualified pack, active enrichment, hybrid gain or live memory result. Legacy vectors are excluded from the production scan. |
 | 5 | Independent revision-pinned columns, save and Markdown export (bc6f5fc). Synthetic 50-pair identity check. | Improve pairing and retention. Human grading of supported clauses is outstanding. Keep generated verdicts off. |
 | 6 | Low-coverage detection, external OCR guidance and test-only page helper (3a07cc6). | Validate artifacts and page geometry. No pack installation, searchable OCR revisions or 30-page quality result. |
 
@@ -22,6 +22,10 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 - Reference machines, independent reviewers and any paid provider credentials for live qualification. Synthetic tests use no real user documents or keys.
 
 ## Measurement log
+
+The final lexical run found all expected top-five passages on 130/150 answerable questions (86.7%, below the 90% gate). Exact 50/50, table 20/20, follow-up 20/20, multi-file 20/20 with both sides, paraphrase 20/40. Span recall was 150/170. All 30 unanswerable and 20 wrong-scope searches returned no hits. This measures retrieval only. No model or grader was involved.
+
+Run the synthetic diagnostic with `cargo test --locked --lib lexical_quality -- --ignored --nocapture`. The development and holdout families have separate document IDs and shared templates. Each has 25 exact, 20 paraphrase, 10 table, 10 follow-up, 10 multi-file, 15 unanswerable and 10 wrong-scope questions. Expected chunks, answers and forbidden files are deterministic. The initial run exposed a false match on the word “is” in all 30 unanswerable questions. The correction filters common English function words only when informative terms remain. Because both splits were inspected, collect a fresh independent set before acceptance.
 
 Windows 10 Pro, approximately 8 GB visible RAM. The release custom-protocol harness with LTO disabled measured 30 imports per fixture. Text median 325 ms, p95 528 ms, maximum 577 ms. PDF median 1,301 ms, p95 1,495 ms, maximum 1,825 ms. Full-library debug search at 100k chunks had p95 731 ms. These runs do not qualify the Windows 11 reference targets.
 

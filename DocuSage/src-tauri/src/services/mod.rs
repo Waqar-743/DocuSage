@@ -16,6 +16,8 @@ pub mod workspace;
 pub mod citations;
 pub mod context_budget;
 pub mod metrics;
+#[cfg(test)]
+mod retrieval_eval;
 pub mod compare_documents;
 #[cfg(test)]
 mod ocr_worker;

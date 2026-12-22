@@ -145,7 +145,8 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
         "had", "what", "when", "where", "which", "who", "how", "why", "can", "could", "would",
-        "should", "about", "into", "your", "does", "did", "not", "but", "you",
+        "should", "about", "into", "your", "does", "did", "not", "but", "you", "is", "of", "to",
+        "it", "on", "by", "as", "at", "in", "an", "or", "be", "do", "if",
     ];
     let filtered: Vec<String> = tokens
         .iter()
@@ -263,6 +264,11 @@ impl VectorStore {
             CREATE TABLE IF NOT EXISTS spans(
                 id TEXT PRIMARY KEY,chunk_id INTEGER UNIQUE REFERENCES chunks(id) ON DELETE CASCADE,
                 page INTEGER, first_line INTEGER,last_line INTEGER,start_byte INTEGER);
+            CREATE TABLE IF NOT EXISTS span_vectors(
+                span_id TEXT NOT NULL REFERENCES spans(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL,
+                embedding BLOB NOT NULL CHECK(length(embedding)=1536),
+                PRIMARY KEY(span_id,fingerprint)) WITHOUT ROWID;
             CREATE UNIQUE INDEX IF NOT EXISTS chunk_position ON chunks(document_id,chunk_index);
             CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_source_path ON chunks(source_path);
@@ -606,11 +612,18 @@ impl VectorStore {
         let mut vec_scored: Vec<(i64, f32)> = Vec::new();
         if let (Some(q_vec), Some(model_name)) = (query_embedding, embedding_model) {
             if !q_vec.is_empty() && !model_name.is_empty() {
+                // Legacy spaces have no verified fingerprint. Only low-level
+                // compatibility fixtures may ever compare their vectors.
+                let sql = if cfg!(test) && !model_name.starts_with("v3:") {
+                    "SELECT c.id, c.embedding FROM chunks c JOIN allowed_docs a ON a.id=c.document_id
+                     WHERE embedding IS NOT NULL AND embedding_model = ?1"
+                } else {
+                    "SELECT c.id,v.embedding FROM allowed_docs a CROSS JOIN chunks c ON c.document_id=a.id
+                     JOIN spans s ON s.chunk_id=c.id JOIN span_vectors v ON v.span_id=s.id
+                     WHERE v.fingerprint=?1"
+                };
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT c.id, c.embedding FROM chunks c JOIN allowed_docs a ON a.id=c.document_id
-                         WHERE embedding IS NOT NULL AND embedding_model = ?1",
-                    )
+                    .prepare(sql)
                     .map_err(|e| format!("Failed to prepare vector scan: {e}"))?;
 
                 let rows = stmt
@@ -894,6 +907,15 @@ mod tests {
         assert_eq!(mismatch.chunks[0].chunk_index, 1);
 
         let _ = std::fs::remove_dir_all(store.db_path().parent().unwrap());
+    }
+
+    #[test]
+    fn question_words_cannot_displace_the_only_content_term() {
+        assert_eq!(
+            sanitize_fts_query("What is the rebate?").as_deref(),
+            Some("\"rebate\"")
+        );
+        assert_eq!(sanitize_fts_query("IS").as_deref(), Some("\"is\""));
     }
 
     #[test]
