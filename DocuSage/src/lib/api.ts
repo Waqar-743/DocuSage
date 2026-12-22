@@ -565,6 +565,9 @@ function previewContext(req: ChatSendRequest): Pick<ChatPlan,'telemetry'|'system
     supplied.map(c => '[' + c.alias + '] ' + JSON.stringify({document:c.documentName,passage:c.evidence.text})).join('\n') :
     'You are a helpful assistant.';
   return {systemPrompt, telemetry:{requestId:req.requestId, citations:supplied, documentCount:citations.length,
+    invalidAliases:[], routingReason:partial ? 'Partial page coverage' : citations.length ? 'Complete extracted text' : 'General chat',
+    scope:citations.map(c=>({documentId:c.evidence.documentId,revisionId:c.evidence.revisionId,chunkCount:1,
+      partialPages:previewDocs.get(c.sourcePath)?.partialPages ?? [],fullText:supplied.includes(c)})),
     mode:partial ? 'fts5Offline' : citations.length ? 'full' : 'none',
     estimatedTokens:Math.ceil(systemPrompt.length/4), totalChars:supplied.reduce((n,c)=>n+c.evidence.text.length,0)}};
 }
@@ -615,7 +618,8 @@ export async function confirmChat(planId: string, approveFull = false): Promise<
   if (isTauri()) return invoke('confirm_chat', { planId, approveFull });
   const pending = mockReviews.get(planId);
   mockReviews.delete(planId);
-  if (!pending || pending.plan.expiresAt <= Date.now() || (pending.plan.telemetry.mode === 'full' && !approveFull))
+  if (!pending || pending.plan.expiresAt <= Date.now() ||
+      (!approveFull && (pending.plan.telemetry.mode === 'full' || pending.plan.telemetry.scope?.some(d=>d.fullText))))
     throw Error('Review required');
   await previewWait(pending.req.requestId, 100);
   return previewResponse(pending.plan.telemetry, pending.plan.model);

@@ -165,13 +165,14 @@ pub fn run_worker_from_env() -> i32 {
                         options.threads = threads;
                         options.use_mmap = use_mmap;
 
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            local_engine::load_model_from_disk(
-                                &model_name,
-                                Path::new(&model_path),
-                                options,
-                            )
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                local_engine::load_model_from_disk(
+                                    &model_name,
+                                    Path::new(&model_path),
+                                    options,
+                                )
+                            }));
 
                         let mut lock = stdout.lock();
                         match outcome {
@@ -191,13 +192,17 @@ pub fn run_worker_from_env() -> i32 {
                                 let msg = payload
                                     .downcast_ref::<&str>()
                                     .copied()
-                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
                                     .unwrap_or("unexpected panic during model load");
                                 local_log::log_line("worker_panic", msg);
                                 emit_event(
                                     &mut lock,
                                     &WorkerEvent::Error {
-                                        message: format!("Local engine panicked while loading model: {msg}"),
+                                        message: format!(
+                                            "Local engine panicked while loading model: {msg}"
+                                        ),
                                     },
                                 );
                             }
@@ -215,17 +220,18 @@ pub fn run_worker_from_env() -> i32 {
                             continue;
                         };
 
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            model.generate_streaming(&req, &cancel, |tok| {
-                                let mut lock = stdout.lock();
-                                emit_event(
-                                    &mut lock,
-                                    &WorkerEvent::Token {
-                                        text: tok.to_string(),
-                                    },
-                                );
-                            })
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                model.generate_streaming(&req, &cancel, |tok| {
+                                    let mut lock = stdout.lock();
+                                    emit_event(
+                                        &mut lock,
+                                        &WorkerEvent::Token {
+                                            text: tok.to_string(),
+                                        },
+                                    );
+                                })
+                            }));
 
                         if let Ok(mut guard) = active_cancel_worker.lock() {
                             *guard = None;
@@ -253,21 +259,28 @@ pub fn run_worker_from_env() -> i32 {
                                 let msg = payload
                                     .downcast_ref::<&str>()
                                     .copied()
-                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
                                     .unwrap_or("unexpected panic during generation");
                                 local_log::log_line("worker_panic", msg);
                                 loaded = None;
                                 emit_event(
                                     &mut lock,
                                     &WorkerEvent::Error {
-                                        message: format!("Local engine panicked while generating: {msg}"),
+                                        message: format!(
+                                            "Local engine panicked while generating: {msg}"
+                                        ),
                                     },
                                 );
                             }
                         }
                     }
                     InferenceCmd::Shutdown => {
-                        local_log::log_line("worker_shutdown", "unloading model and exiting cleanly");
+                        local_log::log_line(
+                            "worker_shutdown",
+                            "unloading model and exiting cleanly",
+                        );
                         drop(loaded.take());
                         break;
                     }
@@ -446,14 +459,10 @@ impl SupervisedWorker {
             alive: true,
         };
 
-        let ready_line = tokio::time::timeout(
-            Duration::from_secs(15),
-            worker.stdout_lines.next_line(),
-        )
-        .await
-        .map_err(|_| {
-            "Isolated local AI worker timed out during startup.".to_string()
-        })?;
+        let ready_line =
+            tokio::time::timeout(Duration::from_secs(15), worker.stdout_lines.next_line())
+                .await
+                .map_err(|_| "Isolated local AI worker timed out during startup.".to_string())?;
 
         match ready_line {
             Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
@@ -570,7 +579,9 @@ impl SupervisedWorker {
             Ok(None) => Err(self
                 .collect_crash_report(&format!("loading {model_name}"))
                 .await),
-            Err(e) => Err(format!("Lost connection to local AI worker while loading {model_name}: {e}")),
+            Err(e) => Err(format!(
+                "Lost connection to local AI worker while loading {model_name}: {e}"
+            )),
         }
     }
 
@@ -580,7 +591,7 @@ impl SupervisedWorker {
         cancel: &CancellationToken,
         mut on_token: impl FnMut(&str),
     ) -> Result<WorkerGenerateOutcome, String> {
-        self.send_request(&WorkerRequest::Generate {
+        let generate = WorkerRequest::Generate {
             system_prompt: req.system_prompt.clone(),
             history: req.history.clone(),
             user_message: req.user_message.clone(),
@@ -588,24 +599,31 @@ impl SupervisedWorker {
             temperature: req.temperature,
             top_p: req.top_p,
             enable_thinking: req.enable_thinking,
-        })
-        .await?;
+        };
+        // A cancelled partial JSON write cannot be reused for a later request.
+        let sent = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Err("Cancelled".to_string()),
+            result=tokio::time::timeout(Duration::from_secs(10),self.send_request(&generate))=>
+                result.unwrap_or_else(|_| Err("Local worker input timed out".into())),
+        };
+        if let Err(e) = sent {
+            self.reap().await;
+            return Err(e);
+        }
 
         let mut first = Some(std::time::Instant::now());
+        let mut idle = tokio::time::Instant::now() + Duration::from_secs(120);
         let mut cancel_deadline = None;
         loop {
             let line_res = if let Some(deadline) = cancel_deadline {
-                match tokio::time::timeout_at(
-                    deadline,
-                    self.stdout_lines.next_line(),
-                )
-                .await
-                {
+                match tokio::time::timeout_at(deadline, self.stdout_lines.next_line()).await {
                     Ok(res) => res,
                     Err(_) => {
                         let _ = self.child.start_kill();
                         self.alive = false;
-                        let _=tokio::time::timeout(Duration::from_secs(1),self.child.wait()).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
                         return Ok(WorkerGenerateOutcome {
                             reply: String::new(),
                             stopped: true,
@@ -622,6 +640,10 @@ impl SupervisedWorker {
                         let _ = tokio::time::timeout_at(deadline,self.send_request(&WorkerRequest::Cancel)).await;
                         continue;
                     }
+                    _ = tokio::time::sleep_until(idle) => {
+                        self.reap().await;
+                        return Err("Local worker stopped responding. Retry to reload the model.".into());
+                    }
                     res = self.stdout_lines.next_line() => res,
                 }
             };
@@ -629,12 +651,20 @@ impl SupervisedWorker {
             match line_res {
                 Ok(Some(line)) => match serde_json::from_str::<WorkerEvent>(&line) {
                     Ok(WorkerEvent::Token { text }) => {
+                        if !text.is_empty() {
+                            idle = tokio::time::Instant::now() + Duration::from_secs(45);
+                        }
                         if !text.is_empty() && !cancel.is_cancelled() {
                             if let Some(start) = first.take() {
-                                super::metrics::record("workerFirstToken",start.elapsed().as_micros() as u64);
+                                super::metrics::record(
+                                    "workerFirstToken",
+                                    start.elapsed().as_micros() as u64,
+                                );
                             }
                         }
-                        if !cancel.is_cancelled(){on_token(&text);}
+                        if !cancel.is_cancelled() {
+                            on_token(&text);
+                        }
                     }
                     Ok(WorkerEvent::Done {
                         render_us,
@@ -645,8 +675,8 @@ impl SupervisedWorker {
                         duration_ms,
                     }) => {
                         if !stopped && !cancel.is_cancelled() {
-                            super::metrics::record("workerRender",render_us);
-                            super::metrics::record("workerPrefill",prefill_us);
+                            super::metrics::record("workerRender", render_us);
+                            super::metrics::record("workerPrefill", prefill_us);
                         }
                         return Ok(WorkerGenerateOutcome {
                             reply,
@@ -676,13 +706,22 @@ impl SupervisedWorker {
         }
     }
 
-    pub async fn shutdown(mut self) {
-        if self.alive {
-            let _ = self.send_request(&WorkerRequest::Shutdown).await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        }
+    async fn reap(&mut self) {
         let _ = self.child.start_kill();
         self.alive = false;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+    }
+
+    pub async fn shutdown(mut self) {
+        if self.alive {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.send_request(&WorkerRequest::Shutdown),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        }
+        self.reap().await;
     }
 }
 
@@ -780,13 +819,14 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
             log_path.display()
         );
 
-        let (mut worker, loaded) = match spawn_and_load_with_fallback(gguf_path, None, log_path.clone()).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("SELFTEST_FAIL (load): {err}");
-                return 1;
-            }
-        };
+        let (mut worker, loaded) =
+            match spawn_and_load_with_fallback(gguf_path, None, log_path.clone()).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("SELFTEST_FAIL (load): {err}");
+                    return 1;
+                }
+            };
 
         println!(
             "Loaded OK: {} (ctx={}, threads={})",
@@ -796,7 +836,8 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
         let req = GenerationRequest {
             system_prompt: "You are a concise assistant.".to_string(),
             history: Vec::new(),
-            user_message: "Reply in one short sentence confirming local offline inference works.".to_string(),
+            user_message: "Reply in one short sentence confirming local offline inference works."
+                .to_string(),
             max_tokens: 48,
             temperature: 0.1,
             top_p: 0.95,
@@ -822,7 +863,11 @@ pub fn run_selftest_cli(gguf_path: &Path) -> i32 {
                     "SELFTEST_PASS\n  Tokens:   {}\n  Duration: {} ms\n  Reply:    {}",
                     out.generated_tokens,
                     out.duration_ms,
-                    if out.reply.is_empty() { &streamed } else { &out.reply }
+                    if out.reply.is_empty() {
+                        &streamed
+                    } else {
+                        &out.reply
+                    }
                 );
                 0
             }

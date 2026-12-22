@@ -11,10 +11,10 @@ use crate::services::ai_client::{stream_chat_completion, ChatMessage};
 use crate::services::context_engine::{prepare_context, resolve_vector_db_path, ContextTelemetry};
 use crate::services::document_pipeline::{canonical_source, ALLOWED_EXTENSIONS};
 use crate::services::index_jobs::{Evidence, Publication};
-use crate::services::metrics::Timer;
 use crate::services::local_runtime::{
     read_persisted_local_state, write_persisted_local_state, LocalRuntimeStatus,
 };
+use crate::services::metrics::Timer;
 use crate::services::vector_store::{IndexedDocument, VectorStore};
 use crate::state::{AppState, RagConfig};
 
@@ -166,7 +166,9 @@ fn approved_payload(
     if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
         || plan.until <= std::time::Instant::now()
         || plan.fingerprint != digest
-        || (!full && prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full)
+        || (!full
+            && (prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full
+                || prepared.telemetry.scope.iter().any(|d| d.full_text)))
     {
         return Err("Review changed or expired. Review the payload again.".into());
     }
@@ -223,8 +225,12 @@ pub async fn prepare_chat(
         return Err("Local calls use chat_send".into());
     }
     let model = effective_model(&provider, req.model_override.as_deref())?;
-    crate::services::context_budget::compact(&mut req.history, 6000);
     let prepared = context(&app, &state, &req, false, handle.token.clone()).await?;
+    crate::services::context_budget::remote_history(
+        &mut req.history,
+        &prepared.system_prompt,
+        &req.prompt,
+    )?;
     let (payload, fingerprint) = render(&provider, &req, &prepared)?;
     let destination = payload.url;
     let plan_id = uuid::Uuid::new_v4().to_string();
@@ -298,6 +304,9 @@ async fn execute(
     if handle.token.is_cancelled() {
         return Err("Cancelled".into());
     }
+    if is_local {
+        let _ = app.emit("chat-context", &prepared.telemetry);
+    }
     if is_local && !state.local_runtime.is_chat_loaded().await {
         let _timer = Timer::start("workerLoad");
         // Zero-config auto-start: automatically load a downloaded GGUF model in-process.
@@ -319,27 +328,45 @@ async fn execute(
             }
             return Err(err);
         }
+        if !req.attached_paths.is_empty() {
+            let actual = context(&app, &state, &req, true, handle.token.clone()).await?;
+            if actual.telemetry.scope != prepared.telemetry.scope {
+                return Err("SourceUnavailable: sources changed while loading the model".into());
+            }
+            prepared = actual;
+            let _ = app.emit("chat-context", &prepared.telemetry);
+        }
     }
-
-    // Emit live context telemetry immediately so the UI badge updates before the first token arrives.
-    let _ = app.emit("chat-context", &prepared.telemetry);
 
     let grounded = !req.attached_paths.is_empty();
     let (mut reply, stopped) = if is_local {
-        state
-            .local_runtime
-            .stream_chat(
-                &mut events,
-                &prepared.system_prompt,
-                &req.history,
-                &req.prompt,
-                provider.temperature,
-                grounded,
-                handle.token.clone(),
-            )
-            .await?
+        loop {
+            let outcome = state
+                .local_runtime
+                .stream_chat(
+                    &mut events,
+                    &prepared.system_prompt,
+                    &req.history,
+                    &req.prompt,
+                    provider.temperature,
+                    grounded,
+                    handle.token.clone(),
+                )
+                .await;
+            match outcome {
+                Err(ref e)
+                    if e.starts_with("BudgetExceeded:")
+                        && !handle.token.is_cancelled()
+                        && prepared.shrink() =>
+                {
+                    let _ = app.emit("chat-context", &prepared.telemetry);
+                }
+                other => break other?,
+            }
+        }
     } else {
         let payload = approved_payload(&state, &provider, &req, &prepared, approval)?;
+        let _ = app.emit("chat-context", &prepared.telemetry);
         let api_key = api_key_for(&provider)?;
         state.online()?;
         stream_chat_completion(
@@ -548,20 +575,34 @@ pub async fn ingest_document(
             .ok_or("Missing filename")?
             .to_string_lossy()
             .into_owned();
-        if let Some(doc) = docs.iter().find(|d| d.path == source_path && d.revision_id.is_some()) {
-            let hash = crate::services::index_jobs::digest_with(&source_path,Some(&control.cancellation))?;
+        if let Some(doc) = docs
+            .iter()
+            .find(|d| d.path == source_path && d.revision_id.is_some())
+        {
+            let hash = crate::services::index_jobs::digest_with(
+                &source_path,
+                Some(&control.cancellation),
+            )?;
             let revision = format!("v3-{}-{}-{hash}", cfg.chunk_size, cfg.chunk_overlap);
             if doc.revision_id.as_ref() == Some(&revision) {
                 control.checkpoint()?;
                 let _publication = publication.lock().unwrap();
                 control.ensure_active()?;
-                if canonical_source(&file_path) != source_path || !store.has_document(&source_path)? {
+                if canonical_source(&file_path) != source_path
+                    || !store.has_document(&source_path)?
+                {
                     return Err("Choose the file again".into());
                 }
                 return Ok(IngestResult {
-                    id:doc.id.clone(), revision_id:revision, partial_pages:doc.partial_pages.clone(),
-                    file_name, chunk_count:doc.chunk_count, char_count:doc.char_count, source_path,
-                    has_embeddings:false, embedding_model:None,
+                    id: doc.id.clone(),
+                    revision_id: revision,
+                    partial_pages: doc.partial_pages.clone(),
+                    file_name,
+                    chunk_count: doc.chunk_count,
+                    char_count: doc.char_count,
+                    source_path,
+                    has_embeddings: false,
+                    embedding_model: None,
                 });
             }
         }
@@ -578,7 +619,9 @@ pub async fn ingest_document(
             );
             Ok(())
         })?;
-        if crate::services::index_jobs::digest_with(&source_path,Some(&control.cancellation))? != data.digest {
+        if crate::services::index_jobs::digest_with(&source_path, Some(&control.cancellation))?
+            != data.digest
+        {
             return Err("File changed during import. Retry.".into());
         }
         control.checkpoint()?;
@@ -1615,7 +1658,9 @@ pub fn get_connected_model(state: tauri::State<'_, AppState>) -> Result<Option<S
 }
 
 #[tauri::command]
-pub fn legacy_embedding_mode(app: tauri::AppHandle) -> Result<Option<crate::services::embedding::EmbeddingBackendKind>,String> {
+pub fn legacy_embedding_mode(
+    app: tauri::AppHandle,
+) -> Result<Option<crate::services::embedding::EmbeddingBackendKind>, String> {
     use crate::services::embedding::EmbeddingBackendKind;
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     for name in ["rag-config.pre-lexical.json", "rag-config.json"] {
@@ -1801,8 +1846,7 @@ pub fn open_external(
     use tauri_plugin_opener::OpenerExt;
     state.online()?;
     let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid URL")?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some()
-    {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("HTTPS required".into());
     }
     app.opener()
@@ -1826,15 +1870,27 @@ pub async fn compare_documents(
 }
 
 #[tauri::command]
-pub async fn workspace_health(app:tauri::AppHandle, rebuild:bool) -> Result<crate::services::chat_workspace::WorkspaceHealth,String> {
+pub async fn workspace_health(
+    app: tauri::AppHandle,
+    rebuild: bool,
+) -> Result<crate::services::chat_workspace::WorkspaceHealth, String> {
     let store = vector_store_for(&app)?;
-    tokio::task::spawn_blocking(move || store.health(rebuild)).await.map_err(|e|e.to_string())?
+    tokio::task::spawn_blocking(move || store.health(rebuild))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn history_page(app:tauri::AppHandle, chat_id:String, branch_id:String, before:Option<usize>) -> Result<Vec<crate::services::chat_workspace::SearchRow>,String> {
+pub async fn history_page(
+    app: tauri::AppHandle,
+    chat_id: String,
+    branch_id: String,
+    before: Option<usize>,
+) -> Result<Vec<crate::services::chat_workspace::SearchRow>, String> {
     let store = vector_store_for(&app)?;
-    tokio::task::spawn_blocking(move || store.history_page(&chat_id,&branch_id,before)).await.map_err(|e|e.to_string())?
+    tokio::task::spawn_blocking(move || store.history_page(&chat_id, &branch_id, before))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1900,6 +1956,9 @@ fn remote_dispatch_requires_the_reviewed_bytes_once() {
     let mut context = PreparedContext {
         telemetry: ContextTelemetry {
             request_id: "test".into(),
+            scope: vec![],
+            invalid_aliases: vec![],
+            routing_reason: String::new(),
             mode: ContextMode::Full,
             estimated_tokens: 10,
             total_chars: 22,

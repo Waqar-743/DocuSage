@@ -712,7 +712,7 @@ fn dedup_and_budget(
     top_k: usize,
     token_budget: usize,
 ) -> Vec<RetrievedChunk> {
-    let mut selected_tokens: Vec<HashSet<String>> = Vec::new();
+    let mut selected_tokens: Vec<(String, HashSet<String>)> = Vec::new();
     let mut out = Vec::new();
     let mut used_tokens = 0usize;
 
@@ -729,14 +729,17 @@ fn dedup_and_budget(
             .take(80)
             .map(|t| t.to_lowercase())
             .collect();
-        let dup = selected_tokens.iter().any(|prev| {
+        let dup = selected_tokens.iter().any(|(path, prev)| {
+            if path != &chunk.source_path {
+                return false;
+            }
             let inter = toks.intersection(prev).count() as f32;
             let union = toks.union(prev).count().max(1) as f32;
             (inter / union) > 0.72
         });
         if !dup {
             used_tokens += chunk.token_count;
-            selected_tokens.push(toks);
+            selected_tokens.push((chunk.source_path.clone(), toks));
             out.push(chunk);
         }
     }

@@ -504,7 +504,7 @@ impl LoadedModel {
             }
             if prompt.tokens.len() > budget {
                 return Err(format!(
-                    "Message is too long for this model's context ({} tokens > {} budget). Try shortening the prompt or attached context.",
+                    "BudgetExceeded: message is too long for this model's context ({} tokens > {} budget). Try shortening the prompt or attached context.",
                     prompt.tokens.len(),
                     budget
                 ));

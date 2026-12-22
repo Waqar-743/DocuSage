@@ -109,6 +109,9 @@ export type ContextCitation = {
 };
 
 export type ContextTelemetry = {
+  routingReason?: string;
+  invalidAliases?: string[];
+  scope?: {documentId:string; revisionId:string; partialPages:number[]; chunkCount:number; fullText:boolean}[];
   requestId: string;
   mode: ContextMode;
   estimatedTokens: number;

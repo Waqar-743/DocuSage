@@ -258,6 +258,26 @@ it('stops preview search and rejects credentials, unknown providers and non-HTTP
   expect(await api.localMetrics()).toEqual({});
 });
 
+it('rejects a full source hidden inside retrieval and keeps streamed text provisional', async () => {
+  await previewProvider('preview-review');
+  const doc=await api.ingestDocument('/preview/scan.pdf');
+  const plan=await api.prepareChat({requestId:'full-scan',providerId:'preview-review',attachedPaths:[doc.sourcePath],prompt:'fee',history:[]});
+  expect(plan.telemetry.mode).toBe('fts5Offline');
+  expect(plan.telemetry.scope?.[0].fullText).toBe(true);
+  await expect(api.confirmChat(plan.planId)).rejects.toThrow('Review required');
+  const chat=useChatStore.getState;
+  const created=chat().createChat();
+  const sending=chat().sendMessage('Test',{providerId:'local'});
+  const request=Object.keys(chat().activeStreams).find(id=>chat().activeStreams[id].chatId===created.id)!;
+  chat().handleStreamToken(request,'first',false,1);
+  chat().handleStreamToken(request,'duplicate',false,1);
+  chat().handleStreamToken(request,'',true,2);
+  chat().handleStreamToken(request,'late',false,3);
+  expect(chat().getActiveBranch().messages[1]).toMatchObject({isStreaming:true,text:'first'});
+  await sending;
+  expect(chat().getActiveBranch().messages[1].isStreaming).toBe(false);
+});
+
 it('cancels a paused refresh without replacing the original and allows retry', async () => {
   vi.useFakeTimers();
   try {

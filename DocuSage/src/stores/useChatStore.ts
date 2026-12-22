@@ -81,7 +81,7 @@ type ChatState = {
 
   // Messaging & Streaming
   sendMessage: (prompt: string, opts?: { providerId?: string; modelOverride?: string }) => Promise<void>;
-  handleStreamToken: (requestId: string, token: string, done: boolean) => void;
+  handleStreamToken: (requestId: string, token: string, done: boolean, sequence?:number) => void;
   handleStreamContext: (telemetry: ContextTelemetry) => void;
   stopActiveChatStream: () => Promise<void>;
   isChatStreaming: (chatId: string) => boolean;
@@ -140,7 +140,7 @@ function schedulePersist(read: () => ChatState) {
  * each as its own state update re-rendered the chat for every token; we now
  * coalesce them and apply at most once per animation frame.
  */
-const pendingTokens = new Map<string, { text: string; done: boolean }>();
+const pendingTokens = new Map<string, string>();
 let tokenFlushHandle: number | null = null;
 
 const scheduleFrame: (cb: () => void) => number =
@@ -151,6 +151,7 @@ const scheduleFrame: (cb: () => void) => number =
 type Decision = 'send' | 'cancel' | 'exclude';
 const reviews = new Map<string, (decision: Decision) => void>();
 const stopped = new Set<string>();
+const lastSequence = new Map<string,number>();
 const awaitingPaint = new Set<string>();
 
 function markFirstPaint(id:string) {
@@ -211,7 +212,8 @@ async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse>
       });
       if (decision === 'send' && !stopped.has(id)) {
         reviewing.delete(id);
-        return accept(await api.confirmChat(plan.planId, plan.telemetry.mode === 'full'));
+        const full = plan.telemetry.mode === 'full' || !!plan.telemetry.scope?.some(d=>d.fullText);
+        return accept(await api.confirmChat(plan.planId, full));
       }
       await api.stopChat(id);
       if (decision !== 'exclude') throw Error('Review cancelled or expired');
@@ -220,6 +222,8 @@ async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse>
   } finally {
     reviewing.delete(id);
     stopped.delete(id);
+    lastSequence.delete(id);
+    pendingTokens.delete(id);
   }
 }
 
@@ -592,10 +596,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       modelLabel,
     };
 
-    const history = branch.messages
-      .filter((m) => !m.isError && !m.interrupted && !m.comparison && !m.isStreaming && m.text.trim().length > 0)
-      .slice(-16)
-      .map((m) => ({ sender: m.sender, text: m.text }));
+    const history:api.ChatHistoryMessage[] = [];
+    for (let i=branch.messages.length-1; i>0 && history.length<16; i--) {
+      const pair=branch.messages.slice(i-1,i+1);
+      if (pair[0].sender!=='user' || pair[1].sender!=='bot' ||
+          pair.some(m=>m.isError || m.interrupted || m.comparison || m.isStreaming || !m.text.trim())) continue;
+      history.unshift(...pair.map(({sender,text})=>({sender,text})));
+      i--;
+    }
 
     const shouldAutoTitle =
       branch.messages.length === 0 && (chat.name === 'New Chat' || chat.name === 'Welcome Chat');
@@ -701,16 +709,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  handleStreamToken: (requestId, token, done) => {
+  handleStreamToken: (requestId, token, done, sequence) => {
     if (!get().activeStreams[requestId] || stopped.has(requestId)) return;
-    const prev = pendingTokens.get(requestId);
-    pendingTokens.set(requestId, { text: (prev?.text ?? '') + token, done: done || Boolean(prev?.done) });
+    const last = lastSequence.get(requestId) ?? 0;
+    if (last===Infinity || (sequence!==undefined && sequence<=last)) return;
+    lastSequence.set(requestId,done ? Infinity : sequence ?? last+1);
+    pendingTokens.set(requestId, (pendingTokens.get(requestId) ?? '') + token);
 
     const flush = () => {
       tokenFlushHandle = null;
       const batch = Array.from(pendingTokens.entries());
       pendingTokens.clear();
-      for (const [reqId, chunk] of batch) applyStreamChunk(reqId, chunk.text, chunk.done);
+      for (const [reqId, chunk] of batch) applyStreamChunk(reqId, chunk);
     };
 
     if (done) {
@@ -851,7 +861,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set(s => ({chats:s.chats.map(c => ({...c, branches:c.branches.map(b => ({...b,
       messages:b.messages.map(m => {
         const next = {...m};
-        if (m.telemetry) next.telemetry = {...m.telemetry, citations:m.telemetry.citations.filter(hit =>
+        if (m.telemetry) next.telemetry = {...m.telemetry, scope:m.telemetry.scope?.filter(d=>d.documentId!==documentId),
+          citations:m.telemetry.citations.filter(hit =>
           hit.evidence?.documentId !== documentId && (!path || hit.sourcePath !== path))};
         if (m.comparison && [...m.comparison.left,...m.comparison.right].some(hit=>hit.documentId===documentId)) {
           delete next.comparison;
@@ -911,7 +922,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 }));
 
-function applyStreamChunk(requestId: string, token: string, done: boolean) {
+function applyStreamChunk(requestId: string, token: string) {
   const { getState: get, setState: set } = useChatStore;
   const meta = get().activeStreams[requestId];
   if (!meta || stopped.has(requestId)) return;
@@ -921,7 +932,7 @@ function applyStreamChunk(requestId: string, token: string, done: boolean) {
     set((s) => ({
       compareResults: s.compareResults.map((col) =>
         col.requestId === requestId
-          ? { ...col, text: col.text + token, isStreaming: !done }
+          ? { ...col, text: col.text + token }
           : col,
       ),
     }));
@@ -939,7 +950,7 @@ function applyStreamChunk(requestId: string, token: string, done: boolean) {
                     ...b,
                     messages: b.messages.map((m) =>
                       m.id === meta.messageId
-                        ? { ...m, text: m.text + token, isStreaming: !done }
+                        ? { ...m, text: m.text + token }
                         : m,
                     ),
                   }
