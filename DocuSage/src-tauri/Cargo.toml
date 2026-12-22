@@ -1,6 +1,6 @@
 [package]
 name = "docusage"
-version = "2.0.8"
+version = "3.0.0"
 description = "Private offline & online AI document assistant for your desktop"
 authors = ["Waqar Ahmed"]
 edition = "2021"
