@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FileText,
   FileUp,
   Folder,
@@ -25,7 +26,9 @@ import { useDocumentStore } from '../../stores/useDocumentStore';
 import { useUiStore } from '../../stores/useUiStore';
 import { useUpdateStore } from '../../stores/useUpdateStore';
 import type { ChatSession } from '../../types';
+import { pageList } from '../../lib/explain';
 import { ConfirmButton, useTheme } from '../common/ui';
+import { IndexJobRow, isOpenJob } from './IndexJobRow';
 
 function relativeTime(ts: number): string {
   const min = Math.round((Date.now() - ts) / 60000);
@@ -86,9 +89,8 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
   const setSidebarTab = useUiStore((s) => s.setSidebarTab);
   const openSettings = useUiStore((s) => s.openSettings);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
-  const pushToast = useUiStore((s) => s.pushToast);
 
-  const updateAvailable = useUpdateStore((s) => s.status === 'available' || s.status === 'ready');
+  const updateAvailable = useUpdateStore((s) => s.status === 'available');
   const openUpdatePopup = useUpdateStore((s) => s.openPopup);
   const updateVersion = useUpdateStore((s) => s.info?.version);
 
@@ -112,7 +114,9 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
   const searchAllChats = useChatStore((s) => s.searchAllChats);
 
   const documents = useDocumentStore((s) => s.documents);
-  const removeDocument = useDocumentStore((s) => s.removeDocument);
+  const indexJobs = useDocumentStore((s) => s.indexJobs);
+  const setRemoveFilePath = useUiStore((s) => s.setRemoveFilePath);
+  const setFilesView = useUiStore((s) => s.setFilesView);
   const attachFiles = useAttachFiles();
 
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -123,18 +127,6 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
   const searchMatches = searching ? searchAllChats(searchQuery) : [];
   const unfiledChats = chats.filter((c) => !c.folderId);
   const rowAction = `p-1 rounded-md ${theme.textMuted} ${theme.hoverBg}`;
-
-  const removeFile = async (path: string, name: string) => {
-    try {
-      await removeDocument(path);
-      // Only after the index entry is gone: drop it from every chat that used it.
-      for (const c of useChatStore.getState().chats) {
-        if (c.attachedDocPaths.includes(path)) detachDocFromChat(c.id, path);
-      }
-    } catch (err) {
-      pushToast('error', `Couldn't remove ${name}: ${String(err)}`);
-    }
-  };
 
   const renderChatRow = (chat: ChatSession) => {
     const selected = chat.id === activeChatId;
@@ -430,6 +422,19 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
               Add files
             </button>
           </div>
+          <div className="px-2.5 pb-2 grid grid-cols-2 gap-1.5">
+            <button type="button" onClick={() => setFilesView('find')} title="Find in files (Ctrl+Shift+F)" className={`h-8 inline-flex items-center justify-center gap-1.5 rounded-md border text-[13px] ${theme.border} ${theme.hoverBg}`}>
+              <Search className="w-3.5 h-3.5" />
+              Find
+            </button>
+            <button type="button" onClick={() => setFilesView('compare')} title="Compare two files" className={`h-8 inline-flex items-center justify-center gap-1.5 rounded-md border text-[13px] ${theme.border} ${theme.hoverBg}`}>
+              <Columns2 className="w-3.5 h-3.5" />
+              Compare
+            </button>
+          </div>
+          {Object.values(indexJobs).filter(isOpenJob).map((job) => (
+            <IndexJobRow key={job.filePath} job={job} />
+          ))}
           <div className="flex items-center justify-between pl-4 pr-3 pb-1">
             <span className={sectionLabel}>In your library</span>
             {documents.length > 0 && <span className={`text-[11px] ${theme.textMuted}`}>Tick to use in this chat</span>}
@@ -461,17 +466,26 @@ export const Sidebar: React.FC<Props> = ({ width, overlay, onCollapse, onNavigat
                           {doc.chunkCount} section{doc.chunkCount === 1 ? '' : 's'}
                           {attached && <span className={theme.accentText}> · in this chat</span>}
                         </span>
+                        {Boolean(doc.partialPages?.length) && (
+                          <span className={`block text-[11.5px] ${theme.textMuted}`}>Little or no text on {pageList(doc.partialPages!)}</span>
+                        )}
                       </span>
                     </label>
+                    {!doc.revisionId && (
+                      <button type="button" onClick={() => void attachFiles()} title="Read by an older version. Choose the file again to use it." className={`shrink-0 text-xs font-medium hover:underline ${theme.accentText}`}>
+                        Add again
+                      </button>
+                    )}
                     <span className="opacity-0 group-hover:opacity-100 focus-within:opacity-100">
-                      <ConfirmButton
-                        label={`Delete document ${doc.name}`}
-                        confirmLabel="Remove"
-                        onConfirm={() => void removeFile(doc.path, doc.name)}
+                      <button
+                        type="button"
+                        aria-label={`Delete document ${doc.name}`}
+                        title="Remove from DocuSage"
+                        onClick={() => setRemoveFilePath(doc.path)}
                         className={`${rowAction} hover:text-rose-500`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                      </ConfirmButton>
+                      </button>
                     </span>
                   </div>
                 );
