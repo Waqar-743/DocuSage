@@ -1,6 +1,6 @@
 import React from 'react';
 import { ExternalLink } from 'lucide-react';
-import docusageLogo from '../../assets/docusage-logo.png';
+import docusageLogo from '../../assets/logo-mark.svg';
 import { explainError } from '../../lib/explain';
 import { useUpdateStore } from '../../stores/useUpdateStore';
 import { useTheme } from '../common/ui';

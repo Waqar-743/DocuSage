@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../../lib/api';
-import docusageLogo from '../../assets/docusage-logo.png';
+import docusageLogo from '../../assets/logo-mark.svg';
 import { useAttachFiles } from '../../hooks/useAttachFiles';
 import { useChatStore } from '../../stores/useChatStore';
 import { useDocumentStore } from '../../stores/useDocumentStore';

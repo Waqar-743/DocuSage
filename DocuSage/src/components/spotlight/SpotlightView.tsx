@@ -1,7 +1,7 @@
 import React from 'react';
 import { Command, FileUp, Maximize2, Pin, PinOff, Plus, Settings, Trash2, X } from 'lucide-react';
 import * as api from '../../lib/api';
-import docusageLogo from '../../assets/docusage-logo.png';
+import docusageLogo from '../../assets/logo-mark.svg';
 import { useAttachFiles } from '../../hooks/useAttachFiles';
 import { useChatStore } from '../../stores/useChatStore';
 import { useUiStore } from '../../stores/useUiStore';
