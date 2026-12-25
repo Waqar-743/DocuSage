@@ -28,9 +28,9 @@
 
 Import and keyword search run locally. Built-in GGUF inference uses a separate worker. External chat requires review and may include whole documents and prior conversations. Backups are plaintext. See the root privacy section for network controls.
 
-## v3 development status
+## v3 release status
 
-The [progress report](docs/planning/PROGRESS.md) tracks release checks and the [desktop contract](docs/planning/FRONTEND_CONTRACT.md) describes available commands. The desktop interface is being integrated separately. Keep the original workspace when testing upgrades. Export newer conversations before going back to an earlier version. A prior version cannot see later edits or deletions in the new index.
+The [progress report](docs/planning/PROGRESS.md) tracks release checks and the [desktop contract](docs/planning/FRONTEND_CONTRACT.md) describes available commands. Version 3.0.0 is released with the new desktop interface. Keep the original workspace when upgrading. Export newer conversations before going back to an earlier version. A prior version cannot see later edits or deletions in the new index.
 
 For a PDF with missing text, check the flagged pages against the original. Run OCR with a trusted local tool and import a searchable copy. An empty search result cannot establish that a clause is absent.
 
