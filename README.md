@@ -14,7 +14,7 @@
   &nbsp; | &nbsp;
   <a href="https://github.com/Waqar-743/DocuSage/releases/latest"><strong>Download Latest Release</strong></a>
   &nbsp; | &nbsp;
-  <a href="DocuSage/docs/releases/v3.0.0.md"><strong>v3.0.0 Release Notes</strong></a>
+  <a href="DocuSage/docs/releases/v3.0.1.md"><strong>v3.0.1 Release Notes</strong></a>
   &nbsp; | &nbsp;
   <a href="DocuSage/docs/hidden-assistant-mode.md"><strong>Assistant Mode</strong></a>
 </p>
