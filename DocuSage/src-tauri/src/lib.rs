@@ -218,6 +218,8 @@ pub fn run() {
             assistant::check_for_updates,
             providers::list_ai_provider_configs,
             providers::save_ai_provider_config,
+            providers::set_ask_before_online,
+            commands::agree_chat_service,
             providers::delete_ai_provider_config,
             providers::set_active_ai_provider,
             providers::test_ai_provider_connection,
