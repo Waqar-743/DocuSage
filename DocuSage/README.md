@@ -26,7 +26,7 @@
   <img src="public/media/desktop-models.webp" alt="DocuSage Offline models catalog" width="100%" />
 </p>
 
-Import and keyword search run locally. Built-in GGUF inference uses a separate worker. External chat requires review and may include whole documents and prior conversations. Backups are plaintext. See the root privacy section for network controls.
+Import and keyword search run locally. Built-in GGUF inference uses a separate worker. Saving an enabled service lets DocuSage send questions, earlier messages and text from attached files (sometimes whole documents) to that address. Existing 3.0.0 services get a one-time notice. Messages then go straight through unless you turn on **Ask me before every online message** in Settings → Online services. Backups are plaintext. See the root privacy section for network controls.
 
 ## v3 development status
 

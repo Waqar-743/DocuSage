@@ -136,9 +136,10 @@ export default function Site() {
         <section className="ply-pink" id="approve">
           <div className="wrap split">
             <div>
-              <h2>Nothing goes online until you say so</h2>
+              <h2>Choose where your questions go</h2>
               <p className="lead">
-                Pick an online model and DocuSage stops to show you the full request first. Press Send, or don’t.
+                Saving an online service gives DocuSage permission to send messages to that address.
+                Chat shows the host. Messages go straight through unless you turn on review.
               </p>
               <h3>What a request can contain</h3>
               <ul className="ticks">
@@ -163,12 +164,13 @@ export default function Site() {
             <div className="shot-crop">
               <img
                 src={appApprove}
-                alt="The review window in DocuSage. It lists the question and the file text, with the buttons Don’t send and Send."
+                alt="The optional review window in DocuSage. It lists the question and the file text, with the buttons Don’t send and Send."
                 width="1920"
                 height="1200"
                 loading="lazy"
               />
             </div>
+            <p>Optional review shown with “Ask me before every online message” turned on in Settings.</p>
           </div>
         </section>
 

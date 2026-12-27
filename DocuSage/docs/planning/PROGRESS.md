@@ -16,7 +16,7 @@ Audit against the implementation plan on feature/v3-upgrade, starting at 078f4bb
 
 ## Interface
 
-Connected: review before sending, offline-only mode, find in files, passage reader, document comparison, saved selections, indexing jobs, removal impact, backup options, index repair and manual update downloads. 24 Vitest tests, the desktop frontend build, the website smoke test and the privacy assertion pass. Screens were checked in a browser with preview data, not in the packaged app.
+Connected features include service and address permission, optional review before each online message, offline-only mode, find in files, passage reader, document comparison, saved selections, indexing jobs, removal impact, backup options, index repair and manual update downloads. 24 Vitest tests, the desktop frontend build, the website smoke test and the privacy assertion pass. Screens were checked in a browser with preview data, not in the packaged app.
 
 ## Needs owner
 
