@@ -167,11 +167,12 @@ function StatusBadge({ status, isDark }: { status: ProviderVerificationStatus; i
   }
 }
 
-/** Turns every outside connection off, including services on this computer. */
-const OfflineOnlySwitch: React.FC = () => {
+const NetworkSettings: React.FC = () => {
   const theme = useTheme();
   const mode = useDocumentStore((s) => s.networkMode);
   const setNetworkMode = useDocumentStore((s) => s.setNetworkMode);
+  const askBeforeOnline = useProviderStore((s) => s.askBeforeOnline);
+  const setAskBeforeOnline = useProviderStore((s) => s.setAskBeforeOnline);
   const pushToast = useUiStore((s) => s.pushToast);
   return (
     <div className={`rounded-lg border px-4 ${theme.border} ${theme.surfaceBg}`}>
@@ -185,9 +186,25 @@ const OfflineOnlySwitch: React.FC = () => {
         label="Offline-only mode"
         description="Only the built-in offline model works. Blocks online services, Ollama and LM Studio, model downloads, links and update checks."
       />
+      <Switch
+        checked={askBeforeOnline}
+        onChange={(enabled) => void setAskBeforeOnline(enabled)}
+        label="Ask me before every online message"
+        description="Review the full request and address, leave out earlier messages or cancel before sending."
+      />
     </div>
   );
 };
+
+function ServiceNotice({ address }: { address: string }) {
+  return (
+    <p className="text-xs leading-relaxed break-words">
+      By saving this service, you agree to send your questions, earlier messages and text from attached files
+      (sometimes the whole file) to <strong className="break-all">{address}</strong> whenever you use it.
+      Messages go straight through unless you turn on review.
+    </p>
+  );
+}
 
 export const ProvidersTab: React.FC = () => {
   const theme = useUiStore((s) => THEMES[s.theme]);
@@ -279,6 +296,7 @@ export const ProvidersTab: React.FC = () => {
       provider: draft.provider,
       enabled: draft.enabled,
       baseUrl: draft.baseUrl || null,
+      agreeToAddress: draft.enabled ? draft.baseUrl : undefined,
       model: draft.model || null,
       organization: draft.organization || null,
       project: draft.project || null,
@@ -295,7 +313,7 @@ export const ProvidersTab: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
-      <OfflineOnlySwitch />
+      <NetworkSettings />
 
       <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] ${theme.surfaceBg} ${theme.border}`}>
         <ShieldCheck className={`w-4 h-4 shrink-0 ${secureStorageAvailable ? theme.accentText : 'text-amber-400'}`} />
@@ -367,6 +385,7 @@ export const ProvidersTab: React.FC = () => {
                 )}
               </div>
 
+              <ServiceNotice address={configured?.baseUrl ?? meta.defaultBaseUrl} />
               {/* Masked API Key Input + Independent Save/Update & Verify buttons */}
               <div className="flex flex-col sm:flex-row gap-2">
                 <div className="relative flex-1 min-w-0">
@@ -420,7 +439,7 @@ export const ProvidersTab: React.FC = () => {
                     className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-[11.5px] font-medium transition-colors disabled:opacity-45 ${theme.border} ${theme.hoverBg}`}
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
-                    <span>{isVerifying ? 'Verifying…' : 'Verify'}</span>
+                    <span>{isVerifying ? 'Verifying…' : keyInputs[meta.kind].trim() ? 'Save and verify' : 'Verify'}</span>
                   </button>
 
                   {configured && hasKey && (
@@ -693,6 +712,7 @@ export const ProvidersTab: React.FC = () => {
                 </span>
                 <input
                   type="password"
+                  disabled={draft.deleteApiKey}
                   value={draft.apiKey}
                   onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
                   placeholder={draft.id ? 'Leave blank to keep existing key' : 'sk-...'}
@@ -714,6 +734,20 @@ export const ProvidersTab: React.FC = () => {
               </label>
             </div>
 
+            {providers.some(p => p.id === draft.id && p.apiKeySet) && (
+              <Switch
+                checked={draft.deleteApiKey}
+                onChange={(deleteApiKey) => setDraft({ ...draft, deleteApiKey, apiKey: '' })}
+                label="Remove the saved key when I save"
+                description="To change the address, remove the old key. Save the new address before entering a new key."
+              />
+            )}
+            <Switch
+              checked={draft.enabled}
+              onChange={(enabled) => setDraft({ ...draft, enabled })}
+              label="Enable this service"
+            />
+            {draft.enabled && draft.baseUrl && <ServiceNotice address={draft.baseUrl} />}
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="submit"

@@ -42,6 +42,7 @@ export type AiProviderConfigInput = Omit<AiProviderConfig, 'id' | 'apiKeySet'> &
   id?: string;
   apiKey?: string;
   deleteApiKey: boolean;
+  agreeToAddress?: string;
 };
 
 export type ProviderModelInfo = {
@@ -50,6 +51,7 @@ export type ProviderModelInfo = {
 };
 
 export type ProviderList = {
+  askBeforeOnline: boolean;
   activeProviderId: string;
   providers: AiProviderConfig[];
   secureStorageAvailable: boolean;
@@ -339,6 +341,9 @@ export type ToastItem = {
 
 export type NetworkMode = 'localContent' | 'strictOffline';
 export type ChatPlan = {
+  service: { id: string; provider: AiProviderKind; baseUrl: string };
+  needsAgreement: boolean;
+  reviewRequired: boolean;
   planId: string;
   requestId: string;
   destination: string;

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Ask your files. See the line the answer came from.</strong><br />
-  A free Windows app that searches your documents on your own computer and asks before anything is sent online.
+  A free Windows app that searches your documents on your own computer. Answer questions offline or choose an online service.
 </p>
 
 <p align="center">
@@ -56,7 +56,7 @@
   <img src="DocuSage/src/site/assets/app-find.webp" alt="Find in files showing matching passages with page and line" width="100%" />
 </p>
 
-### Review a request before it is sent
+### Optional review with “Ask me before every online message” turned on
 
 <p align="center">
   <img src="DocuSage/src/site/assets/app-approve.webp" alt="The review window listing everything an online request contains" width="100%" />
@@ -76,7 +76,7 @@
 - **Provider profiles** support Gemini, OpenAI, Anthropic, Ollama, LM Studio, OpenRouter and custom OpenAI-compatible endpoints. Check model access with the configured provider.
 - **Local passage search:** Drag and drop PDFs, Markdown, TXT, CSV, JSON, HTML, and source code (up to 50 MB). Small single-passage files may use Full Context. Larger files use SQLite FTS5 keyword search. Local semantic packs are disabled.
 - **Find and compare:** Search passages across every file, or line up matching passages from two files.
-- **Review before sending:** See the full request and its address before anything leaves your computer.
+- **Optional review** — Turn on **Ask me before every online message** in Settings → Online services to see each request, leave out earlier messages or cancel.
 - **Instant Transparency & 8 High-Contrast Themes:** Switch between 8 solid themes (Obsidian Dark, Studio Light, Cream, Navy Blue, Graphite Dark, Warm Paper, Rose Quartz, Deep Ocean) and tap `Shift + -` / `Shift + +` to adjust whole-app transparency over any window.
 - **Clean, Organized Workspace:** Manage conversations in folders, delete chats in one click from the sidebar or chat header, branch any message, compare 2–4 models side-by-side, and search across all chat history.
 - **Cursor-Summoned Spotlight & System Tray:** Launch quietly to the tray and summon DocuSage at your cursor with `Alt+Space`.
@@ -103,7 +103,8 @@
 ## Privacy Boundary
 
 - Import and keyword search run locally. Built-in GGUF chat runs on this device. Strict offline mode blocks provider requests including loopback, discovery, downloads, external links and update checks. Other modes allow these network features.
-- Review each external chat send. The system prompt can include **whole documents**, excerpts and names. History can include earlier document text. Provider retention rules apply once sent. Keys use the OS keyring.
+- Saving an enabled online service lets DocuSage send questions, earlier messages, file names and text from attachments (sometimes **whole documents**) to that address. Chat shows the host. Messages go straight through by default in every chat, even after you restart. The service’s retention rules apply. Keys stay in the OS keyring.
+- For services already set up in 3.0.0, DocuSage asks once before the first send. A new address needs new permission. You can turn on review for every message in Settings → Online services.
 - Local databases and exported backups can contain plaintext paths, questions and quotations. Removing a library entry leaves the original file, chat history and independent backups in place.
 
 ---
@@ -122,8 +123,10 @@ flowchart LR
     SEARCH --> CONTEXT[Selected Local Context]
 
     CONTEXT --> LOCAL[Isolated llama.cpp Worker + GGUF]
-    CONTEXT --> REVIEW[Review destination and full payload]
-    REVIEW --> |Approve once| REMOTE[Configured provider]
+    CONTEXT --> CHECK[Check service and address permission]
+    CHECK --> |Default| REMOTE[Configured provider]
+    CHECK --> |Review enabled| REVIEW[Review full request]
+    REVIEW --> |Send| REMOTE
     LOCAL --> STREAM[Streamed Answer + Citations]
     REMOTE --> STREAM
     STREAM --> UI

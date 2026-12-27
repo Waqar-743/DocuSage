@@ -17,6 +17,8 @@ use crate::services::ai_client::{
 use crate::state::AppState;
 
 pub const LOCAL_PROVIDER_ID: &str = "local";
+// Serialize read-modify-write operations, including concurrent first sends.
+static STORE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const KEYRING_SERVICE: &str = "DocuSage";
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +68,18 @@ pub struct AiProviderConfigInput {
     pub temperature: f32,
     pub api_key: Option<String>,
     pub delete_api_key: bool,
+    // Only set by the Settings form that displays this address.
+    pub agree_to_address: Option<String>,
     pub options: Value,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ProviderStore {
+    #[serde(default)]
+    agreements: Vec<ServiceAddress>,
+    #[serde(default)]
+    ask_before_online: bool,
     active_provider_id: String,
     providers: Vec<AiProviderConfig>,
 }
@@ -79,6 +87,7 @@ struct ProviderStore {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderList {
+    pub ask_before_online: bool,
     pub active_provider_id: String,
     pub providers: Vec<AiProviderConfig>,
     pub secure_storage_available: bool,
@@ -119,8 +128,81 @@ fn default_local_provider() -> AiProviderConfig {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceAddress {
+    id: String,
+    provider: AiProviderKind,
+    base_url: String,
+}
+
+impl ServiceAddress {
+    pub fn for_provider(config: &AiProviderConfig) -> Result<Self, String> {
+        Ok(Self {
+            id: config.id.clone(),
+            provider: config.provider,
+            base_url: crate::services::ai_client::effective_base_url(config, None)?,
+        })
+    }
+}
+
+#[derive(Serialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPolicy {
+    pub needs_agreement: bool,
+    pub review_required: bool,
+}
+
+impl ProviderStore {
+    fn policy(&self, service: &ServiceAddress) -> ChatPolicy {
+        ChatPolicy {
+            needs_agreement: !self.agreements.contains(service),
+            review_required: self.ask_before_online,
+        }
+    }
+
+    fn update_agreement(&mut self, service: ServiceAddress, agree: bool) {
+        self.agreements
+            .retain(|a| a.id != service.id || (!agree && *a == service));
+        if agree {
+            self.agreements.push(service);
+        }
+    }
+}
+
+pub fn chat_policy(app: &AppHandle, service: &ServiceAddress) -> ChatPolicy {
+    read_store(app).policy(service)
+}
+
+pub fn agree_to_service(app: &AppHandle, service: ServiceAddress) -> Result<(), String> {
+    let _guard = STORE_WRITE.lock().unwrap();
+    let mut store = load_store(app)?;
+    let current = store
+        .providers
+        .iter()
+        .find(|p| p.id == service.id && p.enabled)
+        .ok_or("Service removed or disabled")?;
+    if ServiceAddress::for_provider(current)? != service {
+        return Err("Service address changed. Try sending again.".into());
+    }
+    store.update_agreement(service, true);
+    write_store(app, &store)
+}
+
+#[tauri::command]
+pub fn set_ask_before_online(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let _guard = STORE_WRITE.lock().unwrap();
+    let mut store = load_store(&app)?;
+    store.ask_before_online = enabled;
+    write_store(&app, &store)?;
+    app.state::<AppState>().invalidate_plans();
+    Ok(())
+}
+
 fn default_store() -> ProviderStore {
     ProviderStore {
+        agreements: Vec::new(),
+        ask_before_online: false,
         active_provider_id: LOCAL_PROVIDER_ID.to_string(),
         providers: vec![default_local_provider()],
     }
@@ -225,15 +307,17 @@ fn secure_storage_available() -> bool {
 }
 
 fn read_store(app: &AppHandle) -> ProviderStore {
-    let path = match store_path(app) {
-        Ok(p) => p,
-        Err(_) => return default_store(),
-    };
+    load_store(app).unwrap_or_else(|_| default_store())
+}
 
-    let mut store = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<ProviderStore>(&raw).ok())
-        .unwrap_or_else(default_store);
+// Never replace an unreadable provider file when recording a setting or agreement.
+fn load_store(app: &AppHandle) -> Result<ProviderStore, String> {
+    let mut store = match fs::read_to_string(store_path(app)?) {
+        Ok(raw) => serde_json::from_str::<ProviderStore>(&raw)
+            .map_err(|e| format!("Cannot parse provider settings: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default_store()),
+        Err(e) => return Err(format!("Cannot read provider settings: {e}")),
+    };
 
     if !store.providers.iter().any(|p| p.id == LOCAL_PROVIDER_ID) {
         store.providers.insert(0, default_local_provider());
@@ -246,8 +330,8 @@ fn read_store(app: &AppHandle) -> ProviderStore {
         store.active_provider_id = LOCAL_PROVIDER_ID.to_string();
     }
 
-    // Preview reads metadata only. Resolve the credential after approval.
-    store
+    // Resolve credentials only after checking permission.
+    Ok(store)
 }
 
 fn write_store(app: &AppHandle, store: &ProviderStore) -> Result<(), String> {
@@ -258,7 +342,14 @@ fn write_store(app: &AppHandle, store: &ProviderStore) -> Result<(), String> {
     }
     let payload = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Cannot serialize provider settings: {e}"))?;
-    fs::write(&path, payload).map_err(|e| format!("Cannot write provider settings: {e}"))
+    // Readers must see either the previous profile and agreement or the new pair.
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temporary, payload)
+        .and_then(|_| fs::rename(&temporary, &path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&temporary);
+            format!("Cannot write provider settings: {e}")
+        })
 }
 
 fn generate_provider_id() -> String {
@@ -403,6 +494,7 @@ fn normalize_config(
 pub fn list_ai_provider_configs(app: AppHandle) -> Result<ProviderList, String> {
     let store = read_store(&app);
     Ok(ProviderList {
+        ask_before_online: store.ask_before_online,
         active_provider_id: store.active_provider_id,
         providers: store.providers,
         secure_storage_available: secure_storage_available(),
@@ -415,8 +507,10 @@ pub fn save_ai_provider_config(
     input: AiProviderConfigInput,
 ) -> Result<AiProviderConfig, String> {
     validate_provider(&input)?;
+    let _guard = STORE_WRITE.lock().unwrap();
+    let agreed_address = input.agree_to_address.clone();
 
-    let mut store = read_store(&app);
+    let mut store = load_store(&app)?;
     let existing = input
         .id
         .as_ref()
@@ -430,13 +524,21 @@ pub fn save_ai_provider_config(
         if config.id == LOCAL_PROVIDER_ID {
             return Err("Reserved provider ID".into());
         }
-        crate::services::ai_client::effective_base_url(&config, None)?;
+        let service = ServiceAddress::for_provider(&config)?;
+        if let Some(address) = &agreed_address {
+            if !config.enabled
+                || crate::services::ai_client::validated_endpoint(address)? != service.base_url
+            {
+                return Err("Check the service address in Settings.".into());
+            }
+        }
         if existing.is_none_or(|p| p.base_url != config.base_url || p.provider != config.provider)
             && read_api_key(&config.id).is_some()
             && !delete_key
         {
             return Err("Remove the saved key before changing endpoints. Save the new endpoint, then re-enter its key.".into());
         }
+        store.update_agreement(service, agreed_address.is_some());
     }
     app.state::<AppState>().invalidate_plans();
     if config.provider == AiProviderKind::Local {
@@ -470,8 +572,10 @@ pub fn delete_ai_provider_config(app: AppHandle, provider_id: String) -> Result<
     if provider_id == LOCAL_PROVIDER_ID {
         return Err("The local provider cannot be deleted.".to_string());
     }
-    let mut store = read_store(&app);
+    let _guard = STORE_WRITE.lock().unwrap();
+    let mut store = load_store(&app)?;
     app.state::<AppState>().invalidate_plans();
+    store.agreements.retain(|a| a.id != provider_id);
     store.providers.retain(|p| p.id != provider_id);
     if store.active_provider_id == provider_id {
         store.active_provider_id = LOCAL_PROVIDER_ID.to_string();
@@ -482,7 +586,8 @@ pub fn delete_ai_provider_config(app: AppHandle, provider_id: String) -> Result<
 
 #[tauri::command]
 pub fn set_active_ai_provider(app: AppHandle, provider_id: String) -> Result<String, String> {
-    let mut store = read_store(&app);
+    let _guard = STORE_WRITE.lock().unwrap();
+    let mut store = load_store(&app)?;
     if !store.providers.iter().any(|p| p.id == provider_id) {
         return Err("Provider does not exist.".to_string());
     }
@@ -613,6 +718,52 @@ pub async fn fetch_ai_provider_models(
     state.online()?;
     let api_key = api_key_for(&config)?;
     fetch_provider_models(&state.http, &config, &api_key).await
+}
+
+#[test]
+fn agreement_survives_restart_and_is_bound_to_profile_kind_and_address() {
+    let mut store: ProviderStore =
+        serde_json::from_str(r#"{"activeProviderId":"legacy","providers":[]}"#).unwrap();
+    let mut config = default_local_provider();
+    config.id = "legacy".into();
+    config.provider = AiProviderKind::OpenAi;
+    config.base_url = Some("https://FIRST.example:443/v1/".into());
+    let service = ServiceAddress::for_provider(&config).unwrap();
+    assert!(store.policy(&service).needs_agreement);
+    assert!(!store.policy(&service).review_required);
+    store.update_agreement(service.clone(), false);
+    assert!(store.policy(&service).needs_agreement);
+    store.update_agreement(service.clone(), true);
+    store.ask_before_online = true;
+    let mut restored: ProviderStore =
+        serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+    config.base_url = Some("https://first.example/v1".into());
+    let same = ServiceAddress::for_provider(&config).unwrap();
+    assert!(!restored.policy(&same).needs_agreement);
+    assert!(restored.policy(&same).review_required);
+    for changed in [
+        ServiceAddress {
+            id: "other".into(),
+            ..same.clone()
+        },
+        ServiceAddress {
+            provider: AiProviderKind::OpenRouter,
+            ..same.clone()
+        },
+        ServiceAddress {
+            base_url: "https://first.example/v2".into(),
+            ..same.clone()
+        },
+        ServiceAddress {
+            base_url: "https://first.example:8443/v1".into(),
+            ..same.clone()
+        },
+    ] {
+        assert!(restored.policy(&changed).needs_agreement);
+    }
+    config.base_url = Some("https://second.example/v1".into());
+    restored.update_agreement(ServiceAddress::for_provider(&config).unwrap(), false);
+    assert!(restored.policy(&same).needs_agreement);
 }
 
 #[test]

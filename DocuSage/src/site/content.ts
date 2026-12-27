@@ -29,9 +29,8 @@ export const SAMPLE_QUESTIONS = [
 
 export const REQUEST_PARTS = [
   'Your question, word for word',
-  'The matching passages, or the entire text of a short file',
-  'Earlier messages in the chat, which you can leave out',
-  'The exact address it goes to',
+  'Matching passages or the entire text of a file',
+  'Earlier messages in the chat, which may include text from files',
 ];
 
 export const FEATURES = [
@@ -56,7 +55,7 @@ export const FAQ = [
   },
   {
     q: 'Are my files uploaded?',
-    a: 'Not with an offline model. If you choose an online service, you see a preview of the whole request first. It can contain passages from your files or, for short files, the entire text of a file. Nothing is sent until you press Send.',
+    a: 'With the built-in model, your files stay on your computer. Saving an online service lets DocuSage send your questions, earlier messages and text from attached files, sometimes the whole file, to that address. Messages go straight through by default. Turn on “Ask me before every online message” in Settings to review each request.',
   },
   {
     q: 'Can the answers be wrong?',

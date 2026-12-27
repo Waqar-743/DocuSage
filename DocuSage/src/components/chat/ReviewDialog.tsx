@@ -127,12 +127,40 @@ const Review: React.FC<{ plan: ChatPlan; count: number }> = ({ plan, count }) =>
   );
 };
 
-/**
- * Shown before any request leaves the built-in model. Everything in the
- * request is listed word for word; nothing is sent until the user agrees.
- */
+const Agreement: React.FC<{ plan: ChatPlan }> = ({ plan }) => {
+  const theme = useTheme();
+  const confirmPlan = useChatStore((s) => s.confirmPlan);
+  const cancelPlan = useChatStore((s) => s.cancelPlan);
+  const [saving, setSaving] = useState(false);
+  return (
+    <Dialog label="Allow this service" onClose={() => void cancelPlan(plan.planId)} className="max-w-md p-5">
+      <h2 tabIndex={-1} data-autofocus className="text-[15px] font-semibold outline-none">
+        Allow messages to this service?
+      </h2>
+      <p className="my-3 break-all text-[13px] font-medium">{plan.service.baseUrl}</p>
+      <p className={`text-[13px] leading-relaxed ${theme.textMuted}`}>
+        When you use this service, DocuSage sends your questions, earlier messages and text from attached files,
+        sometimes the whole file. This applies to all chats.{' '}
+        {plan.reviewRequired
+          ? 'You’ll still review each message before sending.'
+          : 'Future messages go straight through unless you turn on review in Settings.'}
+      </p>
+      <div className="flex justify-end gap-2 mt-4 text-[13px]">
+        <button type="button" className={`h-8 px-3 rounded-md border ${theme.border}`} onClick={() => void cancelPlan(plan.planId)}>
+          Cancel
+        </button>
+        <button type="button" disabled={saving} className={`h-8 px-4 rounded-md ${theme.accent}`}
+          onClick={() => { setSaving(true); void confirmPlan(plan.planId); }}>
+          {plan.reviewRequired ? 'Allow and review' : 'Allow and send'}
+        </button>
+      </div>
+    </Dialog>
+  );
+};
+
 export const ReviewDialog: React.FC = () => {
   const plans = useChatStore((s) => s.pendingPlans);
   const plan = plans[0];
+  if (plan?.needsAgreement) return <Agreement key={plan.planId} plan={plan} />;
   return plan ? <Review key={plan.planId} plan={plan} count={plans.length} /> : null;
 };

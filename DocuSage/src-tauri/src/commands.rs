@@ -97,13 +97,17 @@ fn vector_store_for(app: &tauri::AppHandle) -> Result<VectorStore, String> {
     Ok(VectorStore::new(path))
 }
 
-use crate::providers::AiProviderConfig;
+use crate::providers::{chat_policy, AiProviderConfig, ChatPolicy, ServiceAddress};
 use crate::services::ai_client::{chat_payload, effective_model, Payload};
 use crate::services::context_engine::PreparedContext;
+use crate::state::RequestHandle;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatPlan {
+    service: ServiceAddress,
+    #[serde(flatten)]
+    policy: ChatPolicy,
     plan_id: String,
     request_id: String,
     destination: String,
@@ -115,10 +119,17 @@ pub struct ChatPlan {
     telemetry: ContextTelemetry,
 }
 pub struct Pending {
+    service: ServiceAddress,
     generation: u64,
     req: ChatSendRequest,
     fingerprint: Vec<u8>,
     until: std::time::Instant,
+}
+
+struct Confirmation {
+    plan: Pending,
+    approve_full: bool,
+    reviewed: bool,
 }
 
 fn render(
@@ -144,13 +155,32 @@ fn render(
     Ok((payload, digest.finalize().to_vec()))
 }
 
-fn take_plan(state: &AppState, id: &str) -> Result<Pending, String> {
-    state
-        .plans
-        .lock()
-        .unwrap()
-        .remove(id)
-        .ok_or_else(|| "Review expired or already used".into())
+fn take_plan<'a>(state: &'a AppState, id: &str) -> Result<(Pending, RequestHandle<'a>), String> {
+    // Keep the plan lock until Stop can find the active request.
+    let mut plans = state.plans.lock().unwrap();
+    let plan = plans.remove(id).ok_or("Request expired or already used")?;
+    let handle = state.register_request(&plan.req.request_id)?;
+    Ok((plan, handle))
+}
+
+#[tauri::command]
+pub fn agree_chat_service(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    plan_id: String,
+) -> Result<(), String> {
+    state.online()?;
+    let service = {
+        let plans = state.plans.lock().unwrap();
+        let plan = plans.get(&plan_id).ok_or("Request cancelled or expired")?;
+        if plan.until <= std::time::Instant::now()
+            || plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Request changed or expired".into());
+        }
+        plan.service.clone()
+    };
+    crate::providers::agree_to_service(&app, service)
 }
 
 fn approved_payload(
@@ -158,19 +188,30 @@ fn approved_payload(
     provider: &AiProviderConfig,
     req: &ChatSendRequest,
     prepared: &PreparedContext,
-    approval: Option<(Pending, bool)>,
+    approval: Option<Confirmation>,
+    policy: ChatPolicy,
 ) -> Result<Payload, String> {
     state.online()?;
-    let (plan, full) = approval.ok_or("Remote review required")?;
+    let Confirmation {
+        plan,
+        approve_full,
+        reviewed,
+    } = approval.ok_or("Prepared request required")?;
+    if policy.needs_agreement || plan.service != ServiceAddress::for_provider(provider)? {
+        return Err("Agree to this service address before sending.".into());
+    }
+    if policy.review_required && !reviewed {
+        return Err("Review this message before sending.".into());
+    }
     let (payload, digest) = render(provider, req, prepared)?;
     if plan.generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
         || plan.until <= std::time::Instant::now()
         || plan.fingerprint != digest
-        || (!full
+        || (!approve_full
             && (prepared.telemetry.mode == crate::services::context_engine::ContextMode::Full
                 || prepared.telemetry.scope.iter().any(|d| d.full_text)))
     {
-        return Err("Review changed or expired. Review the payload again.".into());
+        return Err("The request changed or expired. Try sending again.".into());
     }
     Ok(payload)
 }
@@ -219,8 +260,8 @@ pub async fn prepare_chat(
 ) -> Result<ChatPlan, String> {
     state.online()?;
     let handle = state.register_request(&req.request_id)?;
-    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     if provider.provider == AiProviderKind::Local {
         return Err("Local calls use chat_send".into());
     }
@@ -233,16 +274,22 @@ pub async fn prepare_chat(
     )?;
     let (payload, fingerprint) = render(&provider, &req, &prepared)?;
     let destination = payload.url;
+    let service = ServiceAddress::for_provider(&provider)?;
+    let policy = chat_policy(&app, &service);
     let plan_id = uuid::Uuid::new_v4().to_string();
     let mut plans = state.plans.lock().unwrap();
     plans.retain(|_, p| p.until > std::time::Instant::now() && p.req.request_id != req.request_id);
     state.online()?;
+    if generation != state.generation.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Settings changed. Try sending again.".into());
+    }
     if handle.token.is_cancelled() || plans.len() >= 16 {
-        return Err("Cancelled or too many pending reviews".into());
+        return Err("Cancelled or too many pending requests".into());
     }
     plans.insert(
         plan_id.clone(),
         Pending {
+            service: service.clone(),
             generation,
             fingerprint,
             req: req.clone(),
@@ -250,6 +297,8 @@ pub async fn prepare_chat(
         },
     );
     Ok(ChatPlan {
+        service,
+        policy,
         plan_id,
         request_id: req.request_id,
         destination,
@@ -272,9 +321,21 @@ pub async fn confirm_chat(
     state: tauri::State<'_, AppState>,
     plan_id: String,
     approve_full: bool,
+    reviewed: bool,
 ) -> Result<ChatSendResponse, String> {
-    let plan = take_plan(&state, &plan_id)?;
-    execute(app, state, plan.req.clone(), Some((plan, approve_full))).await
+    let (plan, handle) = take_plan(&state, &plan_id)?;
+    execute(
+        app,
+        state.clone(),
+        plan.req.clone(),
+        handle,
+        Some(Confirmation {
+            plan,
+            approve_full,
+            reviewed,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -283,22 +344,23 @@ pub async fn chat_send(
     state: tauri::State<'_, AppState>,
     req: ChatSendRequest,
 ) -> Result<ChatSendResponse, String> {
-    execute(app, state, req, None).await
+    let handle = state.register_request(&req.request_id)?;
+    execute(app, state.clone(), req, handle, None).await
 }
 
 async fn execute(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     req: ChatSendRequest,
-    approval: Option<(Pending, bool)>,
+    handle: RequestHandle<'_>,
+    approval: Option<Confirmation>,
 ) -> Result<ChatSendResponse, String> {
-    let handle = state.register_request(&req.request_id)?;
     let mut events =
         crate::services::ai_client::ChatEvents::new(&app, &req.request_id, handle.token.clone());
     let provider = resolve_provider(&app, req.provider_id.as_deref())?;
     let is_local = provider.provider == AiProviderKind::Local;
     if is_local == approval.is_some() {
-        return Err("Provider changed or remote review required".into());
+        return Err("Provider changed or prepared request required".into());
     }
     let mut prepared = tokio::select! {result=context(&app,&state,&req,is_local,handle.token.clone())=>result?,_=handle.token.cancelled()=>return Err("Cancelled".into())};
     if handle.token.is_cancelled() {
@@ -365,10 +427,18 @@ async fn execute(
             }
         }
     } else {
-        let payload = approved_payload(&state, &provider, &req, &prepared, approval)?;
+        let service = ServiceAddress::for_provider(&provider)?;
+        let policy = chat_policy(&app, &service);
+        let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let payload = approved_payload(&state, &provider, &req, &prepared, approval, policy)?;
         let _ = app.emit("chat-context", &prepared.telemetry);
         let api_key = api_key_for(&provider)?;
         state.online()?;
+        if handle.token.is_cancelled()
+            || generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Request cancelled or changed".into());
+        }
         stream_chat_completion(
             &mut events,
             &state.http,
@@ -501,12 +571,13 @@ pub async fn chat_cloud_rag(
 
 #[tauri::command]
 pub fn stop_chat(state: tauri::State<'_, AppState>, request_id: String) -> Result<(), String> {
-    let _ = state.cancel_request(&request_id)?;
-    state
-        .plans
-        .lock()
-        .unwrap()
-        .retain(|_, p| !request_id.is_empty() && p.req.request_id != request_id);
+    stop_request(&state, &request_id)
+}
+
+fn stop_request(state: &AppState, request_id: &str) -> Result<(), String> {
+    let mut plans = state.plans.lock().unwrap();
+    plans.retain(|_, p| !request_id.is_empty() && p.req.request_id != request_id);
+    state.cancel_request(request_id)?;
     Ok(())
 }
 
@@ -1984,18 +2055,66 @@ fn remote_dispatch_requires_the_reviewed_bytes_once() {
         system_prompt: "chunk-marker".into(),
     };
     let (expected, fingerprint) = render(&provider, &req, &context).unwrap();
+    let service = ServiceAddress::for_provider(&provider).unwrap();
     let pending = || Pending {
+        service: service.clone(),
         req: req.clone(),
         fingerprint: fingerprint.clone(),
         generation: 0,
         until: Instant::now() + Duration::from_secs(60),
     };
+    let agreed = ChatPolicy {
+        needs_agreement: false,
+        review_required: false,
+    };
+    let missing = ChatPolicy {
+        needs_agreement: true,
+        ..agreed
+    };
+    let review = ChatPolicy {
+        review_required: true,
+        ..agreed
+    };
+    let confirm = |policy, reviewed| {
+        let approval = Confirmation {
+            plan: pending(),
+            approve_full: true,
+            reviewed,
+        };
+        approved_payload(&state, &provider, &req, &context, Some(approval), policy)
+    };
+    assert!(confirm(missing, false).is_err());
+    assert!(confirm(missing, true).is_err());
+    assert!(confirm(review, false).is_err());
+    assert!(confirm(review, true).is_ok());
+    state
+        .plans
+        .lock()
+        .unwrap()
+        .insert("stopped".into(), pending());
+    stop_request(&state, &req.request_id).unwrap();
+    assert!(take_plan(&state, "stopped").is_err());
+    state
+        .plans
+        .lock()
+        .unwrap()
+        .insert("starting".into(), pending());
+    let (_, handle) = take_plan(&state, "starting").unwrap();
+    stop_request(&state, &req.request_id).unwrap();
+    assert!(handle.token.is_cancelled());
+    drop(handle);
+
     let mut attempts = Vec::new();
     let mut fake = |p: &AiProviderConfig,
                     c: &PreparedContext,
                     approval: Option<(Pending, bool)>|
      -> Result<(), String> {
-        let payload = approved_payload(&state, p, &req, c, approval)?;
+        let approval = approval.map(|(plan, approve_full)| Confirmation {
+            plan,
+            approve_full,
+            reviewed: false,
+        });
+        let payload = approved_payload(&state, p, &req, c, approval, agreed)?;
         attempts.push((payload.url, payload.body, "sentinel-key"));
         Ok(())
     };
@@ -2019,7 +2138,7 @@ fn remote_dispatch_requires_the_reviewed_bytes_once() {
     fake(
         &provider,
         &context,
-        Some((take_plan(&state, "once").unwrap(), true)),
+        Some((take_plan(&state, "once").unwrap().0, true)),
     )
     .unwrap();
     assert!(take_plan(&state, "once").is_err());

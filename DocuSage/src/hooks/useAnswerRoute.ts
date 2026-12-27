@@ -1,3 +1,4 @@
+import type { AiProviderConfig } from '../types';
 import { isMajorCloudKind } from '../lib/catalog';
 import { useDocumentStore } from '../stores/useDocumentStore';
 import { useProviderStore } from '../stores/useProviderStore';
@@ -14,6 +15,17 @@ export type AnswerRoute = {
   /** Offline-only mode is on and the selected service is not the built-in model. */
   blocked: boolean;
 };
+
+export function serviceRoute(service: AiProviderConfig) {
+  if (service.provider === 'local') return { onDevice: true, destination: 'this computer' };
+  try {
+    const url = new URL(service.baseUrl ?? '');
+    return { onDevice: LOOPBACK.test(url.href), destination: url.host };
+  } catch {
+    // The backend rejects missing or invalid service addresses.
+    return { onDevice: false, destination: service.name };
+  }
+}
 
 /** Describes where the next message will be answered, so the UI can say it plainly. */
 export function useAnswerRoute(): AnswerRoute {
@@ -35,11 +47,8 @@ export function useAnswerRoute(): AnswerRoute {
     };
   }
 
-  const loopback =
-    active.provider === 'ollamaLocal' || active.provider === 'lmStudio' || LOOPBACK.test(active.baseUrl ?? '');
   return {
-    onDevice: loopback,
-    destination: loopback ? 'this computer' : active.name,
+    ...serviceRoute(active),
     blocked: offlineOnly,
     ready: Boolean(!offlineOnly && active.enabled && (active.apiKeySet || !isMajorCloudKind(active.provider))),
   };

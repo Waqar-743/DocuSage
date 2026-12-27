@@ -32,6 +32,7 @@ vi.mock('./lib/api', async (original) => {
     listAiProviderConfigs: vi.fn(async () => ({
       activeProviderId: 'local',
       secureStorageAvailable: true,
+      askBeforeOnline: false,
       providers: [
         {
           id: 'local',
@@ -88,6 +89,9 @@ vi.mock('./lib/api', async (original) => {
     getModelsDir: vi.fn(async () => '/tmp/models'),
     chatSend: vi.fn(),
     prepareChat: vi.fn(),
+    agreeChatService: vi.fn(async () => {}),
+    saveAiProviderConfig: vi.fn(),
+    setAskBeforeOnline: vi.fn(async () => {}),
     confirmChat: vi.fn(),
     checkForUpdates: vi.fn(async () => 'You are using the latest release (3.0.0).'),
     openExternalUrl: vi.fn(async () => {}),
@@ -207,6 +211,32 @@ test('rapid sends create only one backend request', async () => {
   await waitFor(() => expect(api.chatSend).toHaveBeenCalledTimes(1));
 });
 
+test('online settings explain the address before saving and let users opt into review', async () => {
+  await ready();
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Online services' }));
+  const toggle = screen.getByRole('switch', { name: /Ask me before every online message/ }) as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle.checked).toBe(true));
+  expect(api.setAskBeforeOnline).toHaveBeenCalledWith(true);
+  const notice = screen.getByText('https://api.openai.com/v1').parentElement!;
+  expect(notice.textContent).toContain('earlier messages');
+  expect(notice.textContent).toContain('whole file');
+  fireEvent.click(screen.getByRole('button', { name: 'Add Custom Provider' }));
+  fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://custom.example/v2' } });
+  expect(screen.getByText('https://custom.example/v2').parentElement?.textContent).toContain('attached files');
+  vi.mocked(api.saveAiProviderConfig).mockResolvedValueOnce({
+    ...useProviderStore.getState().providers[0], id: 'custom', provider: 'ollamaLocal', baseUrl: 'https://custom.example/v2',
+  });
+  // The test DOM checks range steps with floating-point remainder, so 0.3 fails a 0.05 step.
+  fireEvent.change(screen.getByRole('slider', { name: /Temperature/ }), { target: { value: '0' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save Provider' }));
+  await waitFor(() => expect(api.saveAiProviderConfig).toHaveBeenCalledWith(expect.objectContaining({
+    baseUrl: 'https://custom.example/v2', agreeToAddress: 'https://custom.example/v2', enabled: true,
+  })));
+});
+
 test('Escape closes settings without hiding the assistant', async () => {
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
@@ -282,6 +312,9 @@ test('removing a document detaches it from every chat that used it', async () =>
 
 function plan(requestId: string): ChatPlan {
   return {
+    service: { id: 'remote', provider: 'openAi', baseUrl: 'https://api.example.com/v1' },
+    needsAgreement: false,
+    reviewRequired: true,
     planId: 'plan-1',
     requestId,
     destination: 'https://api.example.com/v1/chat/completions',
@@ -294,7 +327,43 @@ function plan(requestId: string): ChatPlan {
   };
 }
 
-test('an online request is shown in full and only sent after approval', async () => {
+test('an agreed online service shows its host and sends without a dialog', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async req => ({ ...plan(req.requestId), reviewRequired: false }));
+  vi.mocked(api.confirmChat).mockResolvedValue({ reply: 'Direct answer', stopped: false, telemetry: plan('x').telemetry });
+  await ready();
+  act(() => useProviderStore.setState({
+    activeProviderId: 'remote',
+    providers: [{ ...useProviderStore.getState().providers[0], id: 'remote', name: 'Service',
+      provider: 'ollamaLocal', baseUrl: 'https://api.example.com:8443/v1' }],
+  }));
+  expect(screen.getByText(/Online .*api.example.com:8443/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Is this private?' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+  expect(await screen.findByText('Direct answer')).toBeTruthy();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(api.agreeChatService).not.toHaveBeenCalled();
+  expect(api.confirmChat).toHaveBeenCalledExactlyOnceWith('plan-1', true, false);
+});
+
+test('a service from an earlier version needs one short notice before sending', async () => {
+  vi.mocked(api.prepareChat).mockImplementation(async req => ({
+    ...plan(req.requestId), reviewRequired: false, needsAgreement: true,
+  }));
+  vi.mocked(api.confirmChat).mockResolvedValue({ reply: 'First answer', stopped: false, telemetry: plan('x').telemetry });
+  await ready();
+  act(() => void useChatStore.getState().sendMessage('First', { providerId: 'remote' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Allow this service' });
+  expect(dialog.textContent).toContain('https://api.example.com/v1');
+  expect(dialog.textContent).toContain('whole file');
+  expect(dialog.textContent).not.toContain('secret passage');
+  expect(api.confirmChat).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Allow and send' }));
+  expect(await screen.findByText('First answer')).toBeTruthy();
+  expect(api.agreeChatService).toHaveBeenCalledExactlyOnceWith('plan-1');
+  expect(api.confirmChat).toHaveBeenCalledExactlyOnceWith('plan-1', true, false);
+});
+
+test('with review enabled an online request is shown in full and only sent after approval', async () => {
   vi.mocked(api.prepareChat).mockImplementation(async (req) => plan(req.requestId));
   vi.mocked(api.confirmChat).mockResolvedValue({ reply: 'Approved answer', stopped: false, telemetry: plan('x').telemetry });
   await ready();
@@ -311,7 +380,7 @@ test('an online request is shown in full and only sent after approval', async ()
 
   fireEvent.click(screen.getByRole('button', { name: 'Send' }));
   expect(await screen.findByText('Approved answer')).toBeTruthy();
-  expect(api.confirmChat).toHaveBeenCalledWith('plan-1', true);
+  expect(api.confirmChat).toHaveBeenCalledWith('plan-1', true, true);
 });
 
 test('Escape in the review sends nothing and offers the question again', async () => {

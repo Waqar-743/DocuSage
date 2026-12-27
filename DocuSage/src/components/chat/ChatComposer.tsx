@@ -70,9 +70,7 @@ export const ChatComposer: React.FC<Props> = ({ compact = false, focusSignal = 0
     ? 'Offline-only mode is on. Choose an offline model to ask questions.'
     : route.onDevice
       ? 'Runs on this computer. Nothing is sent online.'
-      : attachedCount > 0
-        ? `Uses ${route.destination}. You check the question and file text before they are sent.`
-        : `Uses ${route.destination}. You check the question before it is sent.`;
+      : `Online · Sends to ${route.destination}${attachedCount > 0 ? ' including text from attached files' : ''}.`;
   const RouteIcon = route.onDevice || route.blocked ? Laptop : Cloud;
 
   return (

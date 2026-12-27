@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Columns2, Play, Plus, Trash2, X } from 'lucide-react';
+import { serviceRoute } from '../../hooks/useAnswerRoute';
 import { useChatStore } from '../../stores/useChatStore';
+import { useDocumentStore } from '../../stores/useDocumentStore';
 import { useProviderStore } from '../../stores/useProviderStore';
 import { useUiStore } from '../../stores/useUiStore';
 import type { CompareTarget } from '../../types';
@@ -12,6 +14,7 @@ import { Dialog, useTheme } from './ui';
 
 export const ModelCompare: React.FC = () => {
   const open = useUiStore((s) => s.compareOpen);
+  const offlineOnly = useDocumentStore((s) => s.networkMode === 'strictOffline');
   const setOpen = useUiStore((s) => s.setCompareOpen);
   const theme = useTheme();
 
@@ -48,6 +51,11 @@ export const ModelCompare: React.FC = () => {
   if (!open) return null;
 
   const isStreaming = compareResults.some((r) => r.isStreaming);
+  const onlineHosts = enabledProviders
+    .filter(p => targets.some(t => t.providerId === p.id))
+    .map(serviceRoute)
+    .filter(route => !route.onDevice)
+    .map(route => route.destination);
 
   const addTarget = () => {
     if (targets.length >= 4) return;
@@ -159,6 +167,11 @@ export const ModelCompare: React.FC = () => {
             )}
           </div>
 
+          {onlineHosts.length > 0 && (
+            <p className={`text-xs break-all ${theme.textMuted}`}>
+              {offlineOnly ? 'Offline-only mode blocks' : 'Online · Sends to'} {[...new Set(onlineHosts)].join(', ')}
+            </p>
+          )}
           <div className="flex items-end gap-2">
             <textarea
               rows={2}
@@ -167,7 +180,7 @@ export const ModelCompare: React.FC = () => {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  void runCompare(prompt, targets);
+                  if (!isStreaming) void runCompare(prompt, targets);
                 }
               }}
               placeholder="Ask one question and compare how each model answers"

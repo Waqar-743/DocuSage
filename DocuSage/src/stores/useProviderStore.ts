@@ -33,6 +33,8 @@ type ProviderState = {
   providers: AiProviderConfig[];
   activeProviderId: string;
   secureStorageAvailable: boolean;
+  askBeforeOnline: boolean;
+  setAskBeforeOnline: (enabled: boolean) => Promise<void>;
   modelsByProvider: Record<string, ProviderModelInfo[]>;
   verificationByProvider: Record<string, ProviderVerificationEntry>;
   downloadedModels: DownloadedModel[];
@@ -145,6 +147,16 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
   localTestResult: null,
   localSetup: IDLE_LOCAL_SETUP,
 
+  askBeforeOnline: false,
+  setAskBeforeOnline: async (enabled) => {
+    try {
+      await api.setAskBeforeOnline(enabled);
+      set({ askBeforeOnline: enabled });
+    } catch (err) {
+      useUiStore.getState().pushToast('error', String(err));
+    }
+  },
+
   hydrateProviders: async () => {
     try {
       const [providerList, downloaded, partials, connected, runtime, ragCfg, dir] = await Promise.all([
@@ -208,6 +220,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
 
         return {
           providers: providerList.providers,
+          askBeforeOnline: providerList.askBeforeOnline,
           activeProviderId: providerList.activeProviderId,
           secureStorageAvailable: providerList.secureStorageAvailable,
           verificationByProvider: nextVerification,
@@ -252,7 +265,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
           id: provider.id,
           name: provider.name,
           provider: provider.provider,
-          enabled: true,
+          enabled: provider.enabled,
           baseUrl: provider.baseUrl,
           model: modelId,
           organization: provider.organization,
@@ -325,6 +338,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
         provider: kind,
         enabled: true,
         baseUrl: existing?.baseUrl ?? meta.defaultBaseUrl,
+        agreeToAddress: existing?.baseUrl ?? meta.defaultBaseUrl,
         model: model ?? existing?.model ?? meta.defaultModel,
         organization: existing?.organization ?? null,
         project: existing?.project ?? null,
