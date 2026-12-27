@@ -25,9 +25,9 @@ vi.mock('../lib/api', async (original) => {
   };
 });
 
-async function previewProvider(id:string) {
+async function previewProvider(id: string, agree = true, baseUrl = 'https://preview.invalid/v1') {
   await api.saveAiProviderConfig({id, name:id, provider:'openAi', enabled:true, model:'fixture',
-    baseUrl:'https://preview.invalid/v1', organization:null, project:null, timeoutSecs:30,
+    baseUrl, agreeToAddress: agree ? baseUrl : undefined, organization:null, project:null, timeoutSecs:30,
     temperature:0, options:{}, deleteApiKey:false});
 }
 
@@ -94,7 +94,7 @@ describe('DocuSage v2 Stores & Utilities', () => {
   });
 
   it('runs Model Compare across multiple models concurrently', async () => {
-    await previewProvider('gemini');
+    await previewProvider('gemini', false);
     const sending = useChatStore.getState().runCompare('Compare offline vs online', [
       { id: 't1', providerId: 'local', providerName: 'Local GGUF', model: 'llama-3.2-1b' },
       { id: 't2', providerId: 'gemini', providerName: 'Google Gemini', model: 'gemini-2.5-flash' },
@@ -244,8 +244,136 @@ it('checks branch membership and pages checkpoints without accepting malformed b
   chat().resetFromStorage();
 });
 
+it('remembers one agreement across chats and asks again for a changed address', async () => {
+  const chat = useChatStore.getState;
+  const providerId = 'legacy';
+  await previewProvider(providerId, false);
+  const req = { requestId: 'unapproved', providerId, prompt: 'test', history: [], attachedPaths: [] };
+  const refused = await api.prepareChat(req);
+  await expect(api.confirmChat(refused.planId, true, true)).rejects.toThrow('agreement');
+  const sending = chat().sendMessage('first', { providerId });
+  await vi.waitFor(() => expect(chat().pendingPlans[0]?.needsAgreement).toBe(true));
+  const notice = chat().pendingPlans[0];
+  await chat().confirmPlan(notice.planId);
+  await sending;
+  expect(chat().getActiveBranch().messages.slice(-1)[0].isError).toBeFalsy();
+  chat().createChat();
+  const later = chat().sendMessage('second', { providerId });
+  await Promise.resolve();
+  expect(chat().pendingPlans).toEqual([]);
+  await later;
+  expect(chat().getActiveBranch().messages.slice(-1)[0].isError).toBeFalsy();
+  await previewProvider(providerId, false, 'https://preview.invalid/v2');
+  const changed = await api.prepareChat(req);
+  expect(changed.needsAgreement).toBe(true);
+  expect(changed.service.baseUrl).toBe('https://preview.invalid/v2');
+  await expect(api.confirmChat(changed.planId, true, true)).rejects.toThrow('agreement');
+});
+
+it('ignores a repeated compare and stops all prepared columns before sending', async () => {
+  const providerId = 'stop-all';
+  const chat = useChatStore.getState;
+  await previewProvider(providerId);
+  const targets = ['a', 'b'].map(model => ({ id: model, providerId, providerName: 'Service', model }));
+  const prepare = vi.spyOn(api, 'prepareChat');
+  const confirm = vi.spyOn(api, 'confirmChat');
+  try {
+    const first = chat().runCompare('question', targets);
+    const duplicate = chat().runCompare('question', targets);
+    await chat().stopCompare();
+    await Promise.all([first, duplicate]);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(chat().activeStreams).toEqual({});
+  } finally {
+    prepare.mockRestore();
+    confirm.mockRestore();
+  }
+});
+
+it('shares one service notice across models but reviews each message when enabled', async () => {
+  const providerId = 'compare-legacy';
+  const chat = useChatStore.getState;
+  await previewProvider(providerId, false);
+  await api.setAskBeforeOnline(true);
+  try {
+    const sending = chat().runCompare('test', ['first', 'second'].map(model => ({
+      id: model, providerId, providerName: 'Service', model,
+    })));
+    await vi.waitFor(() => expect(chat().pendingPlans).toHaveLength(2));
+    await chat().confirmPlan(chat().pendingPlans[0].planId);
+    await vi.waitFor(() => expect(chat().pendingPlans.map(p => p.needsAgreement)).toEqual([false, false]));
+    for (const plan of chat().pendingPlans) await chat().confirmPlan(plan.planId);
+    await sending;
+    expect(chat().compareResults.map(r => r.isError)).toEqual([false, false]);
+  } finally {
+    await api.setAskBeforeOnline(false);
+  }
+});
+
+it('sends an agreed whole file directly, enforces optional review and blocks offline sends', async () => {
+  const providerId = 'agreed';
+  await previewProvider(providerId);
+  await api.ingestDocument('agreed.txt');
+  const req = { requestId: 'direct', providerId, prompt: 'question', history: [], attachedPaths: ['agreed.txt'] };
+  const chat = useChatStore.getState;
+  chat().createChat({ attachedDocPaths: req.attachedPaths });
+  const send = chat().sendMessage(req.prompt, { providerId });
+  await Promise.resolve();
+  expect(chat().pendingPlans).toEqual([]);
+  await send;
+  expect(chat().getActiveBranch().messages.slice(-1)[0].telemetry?.mode).toBe('full');
+  await api.setAskBeforeOnline(true);
+  try {
+    const review = await api.prepareChat(req);
+    expect(review.reviewRequired).toBe(true);
+    expect(review.needsAgreement).toBe(false);
+    await expect(api.confirmChat(review.planId, true)).rejects.toThrow('Review required');
+    const reviewed = chat().sendMessage('again', { providerId });
+    await vi.waitFor(() => expect(chat().pendingPlans[0]?.reviewRequired).toBe(true));
+    await chat().confirmPlan(chat().pendingPlans[0].planId);
+    await reviewed;
+    expect(chat().getActiveBranch().messages.slice(-1)[0].isError).toBeFalsy();
+  } finally {
+    await api.setAskBeforeOnline(false);
+  }
+  const ready = await api.prepareChat(req);
+  await api.setNetworkMode('strictOffline');
+  try {
+    await expect(api.confirmChat(ready.planId, true)).rejects.toThrow('offline');
+    await expect(api.prepareChat(req)).rejects.toThrow('offline');
+  } finally {
+    await api.setNetworkMode('localContent');
+  }
+});
+
+it.each(['stop', 'edit', 'attach', 'detach'])('cancels during automatic preparation on %s', async change => {
+  const providerId = 'race';
+  await previewProvider(providerId);
+  await api.ingestDocument('race.txt');
+  const chat = useChatStore.getState;
+  const { id } = chat().createChat({ attachedDocPaths: ['race.txt'] });
+  const confirm = vi.spyOn(api, 'confirmChat');
+  try {
+    const sending = chat().sendMessage('original', { providerId });
+    const duplicate = chat().sendMessage('duplicate', { providerId });
+    if (change === 'stop') await chat().stopActiveChatStream();
+    if (change === 'edit') chat().setDraft(id, 'next draft');
+    if (change === 'attach') chat().attachDocToChat(id, 'new.txt');
+    if (change === 'detach') chat().detachDocFromChat(id, 'race.txt');
+    await Promise.all([sending, duplicate]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(chat().getActiveBranch().messages).toHaveLength(2);
+    expect(chat().getActiveBranch().messages[1].interrupted).toBe(true);
+    if (change === 'edit') expect(chat().drafts[id]).toBe('next draft');
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
 it('rejects external bypass, replaces reviews and cancels on detach', async () => {
   await previewProvider('remote');
+  await api.setAskBeforeOnline(true);
   await api.ingestDocument('/a');
   const original = await vi.importActual<typeof api>('../lib/api');
   await expect(original.chatSend({requestId:'bypass',providerId:'r',prompt:'p',attachedPaths:[],history:[]})).rejects.toThrow();
@@ -258,6 +386,7 @@ it('rejects external bypass, replaces reviews and cancels on detach', async () =
   await expect(api.confirmChat(plan.planId,true)).rejects.toThrow();
   useChatStore.getState().detachDocFromChat(chat.id,'/a');
   await sending;
+  await api.setAskBeforeOnline(false);
   expect(useChatStore.getState().pendingPlans).toEqual([]);
   expect(useChatStore.getState().getActiveBranch().messages[1].isError).toBe(true);
 });

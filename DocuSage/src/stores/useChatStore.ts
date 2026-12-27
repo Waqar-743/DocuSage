@@ -185,6 +185,19 @@ function cancelReviews(chatId?: string) {
   }
 }
 
+function waitForDecision(plan: ChatPlan): Promise<Decision> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => reviews.get(plan.planId)?.('cancel'), Math.max(0, plan.expiresAt - Date.now()));
+    reviews.set(plan.planId, choice => {
+      clearTimeout(timer);
+      reviews.delete(plan.planId);
+      useChatStore.setState(s => ({pendingPlans: s.pendingPlans.filter(p => p.planId !== plan.planId)}));
+      resolve(choice);
+    });
+    useChatStore.setState(s => ({pendingPlans: [...s.pendingPlans, plan]}));
+  });
+}
+
 const reviewing = new Set<string>();
 async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse> {
   const id = req.requestId;
@@ -201,23 +214,18 @@ async function dispatch(req: api.ChatSendRequest): Promise<api.ChatSendResponse>
         await api.stopChat(id);
         throw Error('Review cancelled');
       }
-      const decision = await new Promise<Decision>(resolve => {
-        const timer = setTimeout(() => reviews.get(plan.planId)?.('cancel'), Math.max(0, plan.expiresAt - Date.now()));
-        reviews.set(plan.planId, choice => {
-          clearTimeout(timer);
-          reviews.delete(plan.planId);
-          useChatStore.setState(s => ({pendingPlans: s.pendingPlans.filter(p => p.planId !== plan.planId)}));
-          resolve(choice);
-        });
-        useChatStore.setState(s => ({pendingPlans: [...s.pendingPlans, plan]}));
-      });
+      let decision: Decision = 'send';
+      if (plan.needsAgreement) decision = await waitForDecision(plan);
+      if (decision === 'send' && !stopped.has(id) && plan.reviewRequired) {
+        decision = await waitForDecision({ ...plan, needsAgreement: false });
+      }
       if (decision === 'send' && !stopped.has(id)) {
         reviewing.delete(id);
         const full = plan.telemetry.mode === 'full' || !!plan.telemetry.scope?.some(d=>d.fullText);
-        return accept(await api.confirmChat(plan.planId, full));
+        return accept(await api.confirmChat(plan.planId, full, plan.reviewRequired));
       }
       await api.stopChat(id);
-      if (decision !== 'exclude') throw Error('Review cancelled or expired');
+      if (decision !== 'exclude' || stopped.has(id)) throw Error('Review cancelled or expired');
       req = {...req, history: []};
     }
   } finally {
@@ -256,7 +264,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
       branches:c.branches.map(b => b.id !== c.activeBranchId ? b : {...b,messages:[...b.messages,message]})})}));
     syncPersist(get());
   },
-  confirmPlan: async id => { reviews.get(id)?.('send'); },
+  confirmPlan: async id => {
+    const plan = get().pendingPlans.find(p => p.planId === id);
+    if (!plan) return;
+    if (!plan.needsAgreement) {
+      reviews.get(id)?.('send');
+      return;
+    }
+    try {
+      await api.agreeChatService(id);
+      // Compare may be waiting on several models at the same service.
+      for (const other of get().pendingPlans) {
+        if (other.needsAgreement && other.service.id === plan.service.id &&
+            other.service.provider === plan.service.provider && other.service.baseUrl === plan.service.baseUrl) {
+          reviews.get(other.planId)?.('send');
+        }
+      }
+    } catch (error) {
+      reviews.get(id)?.('cancel');
+      useUiStore.getState().pushToast('error', String(error));
+    }
+  },
   cancelPlan: async id => { reviews.get(id)?.('cancel'); },
   excludeHistory: async id => { reviews.get(id)?.('exclude'); },
   detachEverywhere: path => {
@@ -771,7 +799,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   runCompare: async (rawPrompt, targets) => {
     const prompt = rawPrompt.trim();
-    if (!prompt || targets.length < 2) return;
+    if (!prompt || targets.length < 2 || Object.values(get().activeStreams).some(m => m.kind === 'compare')) return;
     if (targets.filter(t => t.providerId === 'local').length > 1) {
       useUiStore.getState().pushToast('error', 'Choose only one built-in model.');
       return;
@@ -852,9 +880,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   stopCompare: async () => {
     const entries = Object.entries(get().activeStreams).filter(([, m]) => m.kind === 'compare');
-    for (const [reqId] of entries) {
-      await stopRequest(reqId);
-    }
+    // Mark every column stopped before any pending prepare call can resume.
+    await Promise.all(entries.map(([reqId]) => stopRequest(reqId)));
   },
 
   retainedEvidence: id => {

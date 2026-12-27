@@ -121,7 +121,7 @@ function mockDelay(ms = 400): Promise<void> {
 
 export async function chatSend(req: ChatSendRequest): Promise<ChatSendResponse> {
   if (!isTauri()) {
-    if (req.providerId && req.providerId !== 'local') throw Error('Remote review required');
+    if (req.providerId && req.providerId !== 'local') throw Error('Prepared request required');
     const {telemetry} = previewContext(req);
     await previewWait(req.requestId, 500);
     return previewResponse(telemetry, 'local');
@@ -442,6 +442,7 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
   if (!isTauri()) {
     return {
       activeProviderId: mockProvider,
+      askBeforeOnline: mockAskBeforeOnline,
       secureStorageAvailable: true,
       providers: [
         {
@@ -467,16 +468,26 @@ export async function listAiProviderConfigs(): Promise<ProviderList> {
 
 export async function saveAiProviderConfig(input: AiProviderConfigInput): Promise<AiProviderConfig> {
   if (!isTauri()) {
-    const {apiKey, deleteApiKey, ...profile} = input;
+    const {apiKey, deleteApiKey, agreeToAddress, ...profile} = input;
     const saved = {
       ...profile,
       id: input.id ?? `provider-${Date.now()}`,
-      apiKeySet: !!apiKey && !deleteApiKey,
+      apiKeySet: !deleteApiKey && Boolean(apiKey || (input.id && mockProviders.get(input.id)?.apiKeySet)),
       baseUrl: input.baseUrl ?? null,
       model: input.model ?? null,
       organization: input.organization ?? null,
       project: input.project ?? null,
     };
+    if (saved.provider !== 'local') {
+      const service = previewService(saved);
+      if (agreeToAddress !== undefined) {
+        if (!saved.enabled || new URL(agreeToAddress).href.replace(/\/+$/, '') !== service.baseUrl)
+          throw Error('Check the service address in Settings.');
+        mockAgreements.set(saved.id, service);
+      } else if (!previewAgreed(service)) {
+        mockAgreements.delete(saved.id);
+      }
+    }
     mockProviders.set(saved.id, saved);
     mockReviews.clear();
     return saved;
@@ -487,6 +498,7 @@ export async function saveAiProviderConfig(input: AiProviderConfigInput): Promis
 export async function deleteAiProviderConfig(providerId: string): Promise<void> {
   if (!isTauri()) {
     mockProviders.delete(providerId);
+    mockAgreements.delete(providerId);
     if (mockProvider === providerId) mockProvider = 'local';
     mockReviews.clear();
     return;
@@ -538,6 +550,34 @@ export async function openExternalUrl(url: string): Promise<void> {
 const mockProviders = new Map<string,AiProviderConfig>();
 let mockProvider = 'local';
 let mockMode: NetworkMode = 'localContent';
+let mockAskBeforeOnline = false;
+const mockAgreements = new Map<string, ChatPlan['service']>();
+
+function previewService(provider: AiProviderConfig): ChatPlan['service'] {
+  const url = new URL(provider.baseUrl || 'https://preview.invalid/v1');
+  return { id: provider.id, provider: provider.provider, baseUrl: url.href.replace(/\/+$/, '') };
+}
+
+function previewAgreed(service: ChatPlan['service']) {
+  const saved = mockAgreements.get(service.id);
+  return saved?.provider === service.provider && saved.baseUrl === service.baseUrl;
+}
+
+export async function setAskBeforeOnline(enabled: boolean): Promise<void> {
+  if (isTauri()) return invoke('set_ask_before_online', { enabled });
+  mockAskBeforeOnline = enabled;
+  mockReviews.clear();
+}
+
+export async function agreeChatService(planId: string): Promise<void> {
+  if (isTauri()) return invoke('agree_chat_service', { planId });
+  const pending = mockReviews.get(planId);
+  if (mockMode === 'strictOffline' || !pending || pending.plan.expiresAt <= Date.now())
+    throw Error('Request cancelled or expired');
+  const { service } = pending.plan;
+  mockAgreements.set(service.id, service);
+}
+
 const mockReviews = new Map<string, { plan: ChatPlan; req: ChatSendRequest }>();
 const previewRequests = new Map<string, () => void>();
 async function previewWait(id: string, ms: number) {
@@ -602,8 +642,10 @@ export async function prepareChat(req: ChatSendRequest): Promise<ChatPlan> {
   const suffix = provider.provider === 'anthropic' ? '/messages' :
     provider.provider === 'googleGemini' ? '/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse' :
     provider.provider.startsWith('ollama') ? '/api/chat' : '/chat/completions';
+  const service = previewService(provider);
   const plan: ChatPlan = {
-    planId: crypto.randomUUID(), requestId: req.requestId, destination: url.href.replace(/\/$/, '') + suffix,
+    service, needsAgreement: !previewAgreed(service), reviewRequired: mockAskBeforeOnline,
+    planId: crypto.randomUUID(), requestId: req.requestId, destination: service.baseUrl + suffix,
     model, prompt: req.prompt, history: structuredClone(req.history), expiresAt: Date.now() + 60000,
     ...previewContext(req),
   };
@@ -614,11 +656,13 @@ export async function prepareChat(req: ChatSendRequest): Promise<ChatPlan> {
   mockReviews.set(plan.planId, structuredClone({ plan, req }));
   return plan;
 }
-export async function confirmChat(planId: string, approveFull = false): Promise<ChatSendResponse> {
-  if (isTauri()) return invoke('confirm_chat', { planId, approveFull });
+export async function confirmChat(planId: string, approveFull = false, reviewed = false): Promise<ChatSendResponse> {
+  if (isTauri()) return invoke('confirm_chat', { planId, approveFull, reviewed });
   const pending = mockReviews.get(planId);
   mockReviews.delete(planId);
-  if (!pending || pending.plan.expiresAt <= Date.now() ||
+  if (mockMode === 'strictOffline') throw Error('Strict offline');
+  if (pending && !previewAgreed(pending.plan.service)) throw Error('Service agreement required');
+  if (!pending || pending.plan.expiresAt <= Date.now() || (mockAskBeforeOnline && !reviewed) ||
       (!approveFull && (pending.plan.telemetry.mode === 'full' || pending.plan.telemetry.scope?.some(d=>d.fullText))))
     throw Error('Review required');
   await previewWait(pending.req.requestId, 100);
