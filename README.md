@@ -100,7 +100,20 @@
 
 ---
 
-## Privacy Boundary
+## Security and privacy
+
+### Verify a Windows download
+
+Download the installer and `SHA256SUMS.txt` from the [same GitHub release](https://github.com/Waqar-743/DocuSage/releases/latest). In PowerShell, open the download folder and run these commands, replacing the example filename with yours.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\DocuSage_3.0.1_x64-setup.exe
+Get-Content -LiteralPath .\SHA256SUMS.txt
+```
+
+Compare all 64 characters with the entry for your exact filename. Letter case does not matter. If the hashes differ, do not run the installer. A match checks the download against the release files. It does not verify the publisher's identity.
+
+### What stays on your device
 
 - Import and keyword search run locally. Built-in GGUF chat runs on this device. Strict offline mode blocks provider requests including loopback, discovery, downloads, external links and update checks. Other modes allow these network features.
 - Saving an enabled online service lets DocuSage send questions, earlier messages, file names and text from attachments (sometimes **whole documents**) to that address. Chat shows the host. Messages go straight through by default in every chat, even after you restart. The service’s retention rules apply. Keys stay in the OS keyring.
@@ -148,7 +161,7 @@ flowchart LR
 ```bash
 git clone https://github.com/Waqar-743/DocuSage.git
 cd DocuSage/DocuSage
-npm install
+npm ci
 npm run tauri dev
 ```
 
@@ -163,6 +176,7 @@ Run tests:
 
 ```bash
 cd DocuSage/DocuSage
+npm audit           # Check locked npm dependencies, including build and test tools
 npm test            # Frontend Vitest suite
 npm run test:web    # Playwright website + accessibility checks
 ```
